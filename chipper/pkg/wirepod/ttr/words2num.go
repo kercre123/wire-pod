@@ -87,7 +87,7 @@ func words2num(input string) string {
 		return "3600"
 	}
 
-	str_regex_time_pattern := `(\d+|\w+(?:-\w+)?)\s*(`+lcztn.GetText(lcztn.STR_MINUTE)+`|`+lcztn.GetText(lcztn.STR_SECOND)+`|`+lcztn.GetText(lcztn.STR_HOUR)+`)s?`
+	str_regex_time_pattern := `(\d+|[\pL\pN]+(?:-[\pL\pN]+)?)\s*(`+lcztn.GetText(lcztn.STR_MINUTE)+`|`+lcztn.GetText(lcztn.STR_SECOND)+`|`+lcztn.GetText(lcztn.STR_HOUR)+`)s?`
 
 	// timePattern := regexp.MustCompile(`(\d+|\w+(?:-\w+)?)\s*(minute|second|hour)s?`)
 	timePattern := regexp.MustCompile(str_regex_time_pattern)
