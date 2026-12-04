@@ -172,7 +172,7 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 	weatherAPIKey := vars.Config().Weather.Key
 	weatherAPIUnit := vars.Config().Weather.Unit
 	weatherAPIProvider := vars.Config().Weather.Provider
-	if weatherAPIEnabled && weatherAPIKey != "" {
+	if weatherAPIEnabled && (weatherAPIKey != "" || weatherAPIProvider == ecProvider) {
 		weatherEnabled = true
 		logger.Println("Weather API enabled")
 	} else {
@@ -199,7 +199,14 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 	}
 
 	if weatherEnabled {
-		if weatherAPIProvider == "weatherapi.com" {
+		if weatherAPIProvider == ecProvider {
+			result, err := getEnvironmentCanadaWeather(location, weatherAPIUnit, hoursFromNow)
+			if err != nil {
+				logger.Println("Environment Canada weather unavailable: " + err.Error())
+				return "undefined", "false", "test", location, "", ""
+			}
+			return result.Condition, result.Forecast, result.Timestamp, result.Location, result.Temperature, result.Unit
+		} else if weatherAPIProvider == "weatherapi.com" {
 			params := url.Values{}
 			params.Add("key", weatherAPIKey)
 			params.Add("q", location)
