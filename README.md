@@ -33,3 +33,9 @@ If you want to :P
 - [fforchino](https://github.com/fforchino) for adding many features such as localization and multilanguage, and for helping out
 - [xanathon](https://github.com/xanathon) for the publicity and web interface help
 - Anyone who has opened an issue and/or created a pull request for wire-pod
+
+### Environment and Climate Change Canada weather
+
+In the web setup, select **Environment and Climate Change Canada**; no API key is needed. Set the robot's weather location to a supported Canadian city, for example `Toronto, Ontario, Canada`. Current observations and available hourly forecasts come from the [MSC GeoMet City Page Weather collection](https://eccc-msc.github.io/open-data/msc-data/citypage-weather/), which is experimental and covers selected Canadian locations. Ambiguous cities, unavailable or stale observations, and unavailable forecast hours return the normal weather error instead of guessed values. Responses are cached for five minutes.
+
+Data source: Environment and Climate Change Canada. See the [data licence](https://eccc-msc.github.io/open-data/licence/readme_en/). To run the opt-in live-service test, set `WIREPOD_ENV_CANADA_LIVE_TEST=1` when running the `ttr` package tests.

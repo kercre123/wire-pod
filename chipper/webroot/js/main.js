@@ -217,7 +217,8 @@ function sendIntentAdd() {
 }
 
 function checkWeather() {
-  getE("apiKeySpan").style.display = getE("weatherProvider").value ? "block" : "none";
+  getE("apiKeySpan").style.display = getE("weatherProvider").value && getE("weatherProvider").value !== "environment-canada" ? "block" : "none";
+  getE("ecWeatherAttribution").style.display = getE("weatherProvider").value === "environment-canada" ? "block" : "none";
 }
 
 function sendWeatherAPIKey() {
