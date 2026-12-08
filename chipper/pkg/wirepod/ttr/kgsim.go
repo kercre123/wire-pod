@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -417,6 +418,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			}()
 		}
 		var disconnect bool
+		var wantFollowUp atomic.Bool
 		numInResp := 0
 		for {
 			respSlice := fullRespSlice
@@ -437,7 +439,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			logger.Println(respSlice[numInResp])
 			acts := GetActionsFromString(respSlice[numInResp])
 			nChat[len(nChat)-1].Content = fullRespText
-			disconnect = PerformActions(nChat, acts, robot, stopStop)
+			disconnect = performActionsWithFollowUp(nChat, acts, robot, stopStop, &wantFollowUp)
 			if disconnect {
 				break
 			}
@@ -450,21 +452,10 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			}
 		}
 		time.Sleep(time.Millisecond * 100)
-		// if isKG {
-		// 	robot.Conn.PlayAnimation(
-		// 		ctx,
-		// 		&vectorpb.PlayAnimationRequest{
-		// 			Animation: &vectorpb.Animation{
-		// 				Name: "anim_knowledgegraph_success_01",
-		// 			},
-		// 			Loops: 1,
-		// 		},
-		// 	)
-		// 	time.Sleep(time.Millisecond * 3300)
-		// }
 		if !interrupted {
 			stopStop <- true
 			stop <- true
+			triggerFollowUpIfNeeded(robot, esn, isKG, wantFollowUp.Load(), vars.Config().Knowledge.SaveChat, fullRespSlice)
 		}
 	}
 	return "", nil

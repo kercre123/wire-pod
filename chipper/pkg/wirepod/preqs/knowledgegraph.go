@@ -2,8 +2,8 @@ package processreqs
 
 import (
 	"encoding/json"
-	"strings"
 	"regexp"
+	"strings"
 
 	pb "github.com/digital-dream-labs/api/go/chipperpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
@@ -69,11 +69,24 @@ func houndifyKG(req sr.SpeechRequest) string {
 	return apiResponse
 }
 
+var streamKGFunc = ttr.StreamingKGSim
+
 func streamingKG(req *vtt.KnowledgeGraphRequest, speechReq sr.SpeechRequest) string {
 	// have him start "thinking" right after the text is transcribed
 	transcribedText, err := sttHandler(speechReq)
-	if err != nil {
-		return "There was an error."
+	if err != nil || strings.TrimSpace(transcribedText) == "" {
+		if err != nil {
+			logger.Println("(KG) STT error for " + req.Device + ": " + err.Error())
+		}
+		if sendErr := req.Stream.Send(&pb.KnowledgeGraphResponse{
+			Session:     req.Session,
+			DeviceId:    req.Device,
+			CommandType: NoResult,
+			SpokenText:  "",
+		}); sendErr != nil {
+			logger.Println("(KG) stream send error: " + sendErr.Error())
+		}
+		return ""
 	}
 	kg := pb.KnowledgeGraphResponse{
 		Session:     req.Session,
@@ -81,8 +94,11 @@ func streamingKG(req *vtt.KnowledgeGraphRequest, speechReq sr.SpeechRequest) str
 		CommandType: NoResult,
 		SpokenText:  "bla bla bla bla bla bla bla bla bla bla",
 	}
-	req.Stream.Send(&kg)
-	_, err = ttr.StreamingKGSim(req, req.Device, transcribedText, true)
+	if err := req.Stream.Send(&kg); err != nil {
+		logger.Println("(KG) stream send error: " + err.Error())
+		return ""
+	}
+	_, err = streamKGFunc(req, req.Device, transcribedText, true)
 	if err != nil {
 		logger.Println("LLM error: " + err.Error())
 	}
@@ -133,21 +149,21 @@ func houndifyTextRequest(queryText string, device string, session string) string
 	if !vars.Config().Knowledge.Enable || vars.Config().Knowledge.Provider != "houndify" {
 		return "Houndify is not enabled."
 	}
-	
+
 	logger.Println("Sending text request to Houndify...")
-	
+
 	req := houndify.TextRequest{
 		Query:     queryText,
 		UserID:    device,
 		RequestID: session,
 	}
-	
+
 	serverResponse, err := HKGclient.TextSearch(req)
 	if err != nil {
 		logger.Println("Error sending text request to Houndify:", err)
 		return ""
 	}
-	
+
 	apiResponse, err := ParseSpokenResponse(serverResponse)
 	if err != nil {
 		logger.Println("Error parsing Houndify response:", err)
@@ -156,7 +172,7 @@ func houndifyTextRequest(queryText string, device string, session string) string
 	}
 
 	apiResponse = cleanHoundifyResponse(apiResponse)
-	
+
 	logger.Println("Houndify response:", apiResponse)
 	return apiResponse
 }
