@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vector"
@@ -159,7 +160,7 @@ func CreatePrompt(origPrompt string, model string, isKG bool) string {
 				prompt = prompt + promptAppendage
 			}
 		}
-		if isKG && vars.Config().Knowledge.SaveChat {
+		if vars.Config().Knowledge.SaveChat {
 			promptAppentage := "\n\nNOTE: You are in 'conversation' mode. If you ask the user a question near the end of your response, you MUST use newVoiceRequest. If you decide you want to end the conversation, you should not use it."
 			prompt = prompt + promptAppentage
 		} else {
@@ -388,6 +389,10 @@ func DoSayText_OpenAI(robot *vector.Vector, input string) error {
 }
 
 func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector, stopStop chan bool) {
+	doGetImageWithFollowUp(msgs, param, robot, stopStop, nil)
+}
+
+func doGetImageWithFollowUp(msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector, stopStop chan bool, wantFollowUp *atomic.Bool) {
 	stopImaging := false
 	go func() {
 		for range stopStop {
@@ -597,7 +602,7 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 		}
 		logger.Println(respSlice[numInResp])
 		acts := GetActionsFromString(respSlice[numInResp])
-		PerformActions(msgs, acts, robot, stopStop)
+		performActionsWithFollowUp(msgs, acts, robot, stopStop, wantFollowUp)
 		numInResp = numInResp + 1
 		if stopImaging {
 			return
@@ -607,10 +612,19 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 
 func DoNewRequest(robot *vector.Vector) {
 	time.Sleep(time.Second / 3)
-	robot.Conn.AppIntent(context.Background(), &vectorpb.AppIntentRequest{Intent: "knowledge_question"})
+	if robot == nil || robot.Conn == nil {
+		return
+	}
+	if _, err := robot.Conn.AppIntent(context.Background(), &vectorpb.AppIntentRequest{Intent: "knowledge_question"}); err != nil {
+		logger.Println("Follow-up AppIntent error: " + err.Error())
+	}
 }
 
 func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector, stopStop chan bool) bool {
+	return performActionsWithFollowUp(msgs, actions, robot, stopStop, nil)
+}
+
+func performActionsWithFollowUp(msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector, stopStop chan bool, wantFollowUp *atomic.Bool) bool {
 	// assuming we have behavior control already
 	stopPerforming := false
 	go func() {
@@ -630,10 +644,14 @@ func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, 
 		case action.Action == ActionPlayAnimationWI:
 			DoPlayAnimationWI(action.Parameter, robot)
 		case action.Action == ActionNewRequest:
-			go DoNewRequest(robot)
+			if wantFollowUp != nil {
+				wantFollowUp.Store(true)
+			} else {
+				go DoNewRequest(robot)
+			}
 			return true
 		case action.Action == ActionGetImage:
-			DoGetImage(msgs, action.Parameter, robot, stopStop)
+			doGetImageWithFollowUp(msgs, action.Parameter, robot, stopStop, wantFollowUp)
 			return true
 		case action.Action == ActionPlaySound:
 			DoPlaySound(action.Parameter, robot)

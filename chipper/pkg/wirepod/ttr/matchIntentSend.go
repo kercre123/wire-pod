@@ -36,6 +36,19 @@ func IntentPass(req interface{}, intentThing string, speechText string, intentPa
 		req2 = str
 		esn = req2.Device
 		isIntentGraph = true
+	} else if kgReq, ok := req.(*vtt.KnowledgeGraphRequest); ok {
+		kg := &pb.KnowledgeGraphResponse{
+			Session:     kgReq.Session,
+			DeviceId:    kgReq.Device,
+			CommandType: "NoResultCommand",
+			SpokenText:  "",
+		}
+		if err := kgReq.Stream.Send(kg); err != nil {
+			return nil, err
+		}
+		return &vtt.KnowledgeGraphResponse{Intent: kg}, nil
+	} else {
+		return nil, fmt.Errorf("unsupported request type for IntentPass")
 	}
 
 	// intercept if not intent graph but intent graph is enabled
@@ -334,7 +347,7 @@ func KnowledgeGraphResponseIG(req *vtt.IntentGraphRequest, spokenText string, qu
 		QueryText:    queryText,
 		CommandType:  pb.RobotMode_VOICE_COMMAND.String(),
 	}
-	
+
 	if err := req.Stream.Send(&intentGraphSend); err != nil {
 		return err
 	}
