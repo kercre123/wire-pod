@@ -549,23 +549,23 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api-sdk/trigger_wake_word":
 		robotIP := vars.HostOnly(robotObj.Target)
 		consoleURL := "http://" + net.JoinHostPort(robotIP, "8889") + "/consolevarset?key=FakeButtonPressType&value=singlePressDetected"
-		
+
 		client := &http.Client{
 			Timeout: 10 * time.Second,
 		}
-		
+
 		resp, err := client.Get(consoleURL)
 		if err != nil {
 			http.Error(w, "Failed to trigger wake word: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		defer resp.Body.Close()
-		
+
 		if resp.StatusCode != http.StatusOK {
 			http.Error(w, "Consolevars returned error", resp.StatusCode)
 			return
 		}
-		
+
 		fmt.Fprint(w, "success")
 		return
 	}
@@ -657,35 +657,6 @@ func startEventStream(robot *Robot) {
 	}()
 }
 
-func camStreamHandler(w http.ResponseWriter, r *http.Request) {
-	robot, err := getRobot(r.FormValue("serial"))
-	if err != nil {
-		fmt.Fprint(w, "error: "+err.Error())
-		return
-	}
-	frames, unsubscribe := robot.subscribeCam()
-	defer unsubscribe()
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=--boundary")
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case frame, ok := <-frames:
-			if !ok {
-				return
-			}
-			fmt.Fprintf(w, "--boundary\r\nContent-Type: image/jpeg\r\n\r\n")
-			if _, err := w.Write(frame); err != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}
-}
-
 func DisableCachingAndSniffing(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate;")
@@ -719,7 +690,7 @@ func BeginServer() {
 	http.HandleFunc("/ok", connCheck)
 	InitJdocsPinger()
 	// camstream
-	http.HandleFunc("/cam-stream", camStreamHandler)
+	http.HandleFunc("/cam-stream", handleCamStream)
 	logger.Println("Starting SDK app")
 	fmt.Printf("Starting server at port 80 for connCheck\n")
 	ipAddr := vars.GetOutboundIP().String()
