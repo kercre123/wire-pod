@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,12 +33,16 @@ type AlarmView struct {
 	Warnings      []string `json:"warnings,omitempty"`
 }
 
-// RobotView is one reachable robot.
+// RobotView is one reachable or referenced robot.
 type RobotView struct {
-	ESN      string `json:"esn"`
-	Name     string `json:"name,omitempty"`
-	Quiet    bool   `json:"quiet"`
-	Enrolled bool   `json:"enrolled"` // false: an alarm names this robot but the pod does not know it
+	ESN          string `json:"esn"`
+	Name         string `json:"name,omitempty"`
+	Nickname     string `json:"nickname,omitempty"`
+	HardwareName string `json:"hardware_name,omitempty"`
+	Quiet        bool   `json:"quiet"`
+	Paused       bool   `json:"paused"`
+	Active       bool   `json:"active"`
+	Enrolled     bool   `json:"enrolled"` // false: an alarm names this robot but the pod does not know it
 }
 
 type apiError struct {
@@ -102,41 +107,40 @@ func (e *Engine) ServeAPI(w http.ResponseWriter, r *http.Request, sub string) {
 	writes := map[string]func(http.ResponseWriter, *http.Request){
 		"save": e.apiSave, "delete": e.apiDelete, "toggle": e.apiToggle, "skip_next": e.apiSkipNext,
 		"unskip": e.apiUnskip, "test": e.apiTest, "dismiss": e.apiDismiss, "snooze": e.apiSnooze,
-		"settings": e.apiSettings, "tone_upload": e.apiToneUpload, "tone_delete": e.apiToneDelete,
+		"settings": e.apiSettings, "robot_meta": e.apiRobotMeta, "tone_upload": e.apiToneUpload,
+		"tone_delete": e.apiToneDelete,
 	}
 	if h, ok := reads[sub]; ok {
-		if r.Method != http.MethodGet {
-			fail(w, http.StatusMethodNotAllowed, "GET only")
-			return
-		}
-		h(w, r)
+		serveMethod(w, r, http.MethodGet, "GET only", h)
 		return
 	}
 	if h, ok := writes[sub]; ok {
-		if r.Method != http.MethodPost {
-			fail(w, http.StatusMethodNotAllowed, "POST only")
-			return
-		}
-		h(w, r)
+		serveMethod(w, r, http.MethodPost, "POST only", h)
 		return
 	}
 	fail(w, http.StatusNotFound, "no such alarms endpoint")
 }
 
+func serveMethod(w http.ResponseWriter, r *http.Request, want, msg string, h func(http.ResponseWriter, *http.Request)) {
+	if r.Method != want {
+		fail(w, http.StatusMethodNotAllowed, msg)
+		return
+	}
+	h(w, r)
+}
+
 func (e *Engine) robotViews() []RobotView {
+	set := e.store.Settings()
+	namer, _ := e.prov.(RobotNamer)
 	seen := map[string]bool{}
 	var out []RobotView
-	add := func(esn string, enrolled bool) {
-		esn, err := NormalizeESN(esn)
+	add := func(raw string, enrolled bool) {
+		esn, err := NormalizeESN(raw)
 		if err != nil || seen[esn] {
 			return
 		}
 		seen[esn] = true
-		v := RobotView{ESN: esn, Quiet: e.prov.Quiet(esn), Enrolled: enrolled}
-		if n, ok := e.prov.(RobotNamer); ok {
-			v.Name = n.Name(esn)
-		}
-		out = append(out, v)
+		out = append(out, e.buildRobotView(esn, enrolled, set, namer))
 	}
 	for _, s := range e.prov.Enrolled() {
 		add(s, true)
@@ -145,8 +149,26 @@ func (e *Engine) robotViews() []RobotView {
 		for _, s := range a.Robots {
 			add(s, false)
 		}
+		for _, rl := range a.Rules {
+			for _, s := range rl.Robots {
+				add(s, false)
+			}
+		}
 	}
 	return out
+}
+
+func (e *Engine) buildRobotView(esn string, enrolled bool, set Settings, namer RobotNamer) RobotView {
+	v := RobotView{
+		ESN: esn, Quiet: e.prov.Quiet(esn), Paused: set.IsRobotPaused(esn),
+		Active: e.Active(esn), Enrolled: enrolled,
+	}
+	if namer != nil {
+		v.HardwareName = strings.TrimSpace(namer.Name(esn))
+	}
+	v.Nickname = set.RobotNames[esn]
+	v.Name = firstNonEmpty(v.Nickname, v.HardwareName)
+	return v
 }
 
 func (e *Engine) view(a Alarm, now time.Time, robots map[string]RobotView) AlarmView {
@@ -163,25 +185,42 @@ func (e *Engine) view(a Alarm, now time.Time, robots map[string]RobotView) Alarm
 	return v
 }
 
-func (e *Engine) warnings(a Alarm, robots map[string]RobotView) []string {
-	var w []string
-	targets := a.Robots
-	if len(targets) == 0 {
-		for esn := range robots {
-			targets = append(targets, esn)
-		}
-		if len(targets) == 0 {
-			w = append(w, "no robots are enrolled on this pod")
+func collectWarningTargets(a Alarm, robots map[string]RobotView) ([]string, bool) {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
 		}
 	}
-	for _, esn := range targets {
-		r, known := robots[esn]
-		switch {
-		case !known || !r.Enrolled:
-			w = append(w, "robot "+esn+" is not enrolled on this pod")
-		case r.Quiet && !a.OverrideQuiet:
-			w = append(w, "robot "+esn+" is in quiet mode: this alarm will not sound unless you allow it to override quiet mode")
+	for _, esn := range a.Robots {
+		add(esn)
+	}
+	for _, rl := range a.Rules {
+		for _, esn := range rl.Robots {
+			add(esn)
 		}
+	}
+	if len(out) > 0 {
+		sort.Strings(out)
+		return out, false
+	}
+	for esn := range robots {
+		add(esn)
+	}
+	sort.Strings(out)
+	return out, len(out) == 0
+}
+
+func (e *Engine) warnings(a Alarm, robots map[string]RobotView) []string {
+	var w []string
+	targets, emptyFleet := collectWarningTargets(a, robots)
+	if emptyFleet {
+		w = append(w, "no robots are enrolled on this pod")
+	}
+	for _, esn := range targets {
+		w = appendRobotWarnings(w, esn, robots[esn], a.OverrideQuiet)
 	}
 	if !e.tones.Exists(a.Tone) {
 		w = append(w, "tone "+a.Tone+" is missing; the classic tone will be used")
@@ -194,16 +233,40 @@ func (e *Engine) warnings(a Alarm, robots map[string]RobotView) []string {
 	return w
 }
 
-func (e *Engine) apiList(w http.ResponseWriter, _ *http.Request) {
+func appendRobotWarnings(w []string, esn string, r RobotView, overrideQuiet bool) []string {
+	if !r.Enrolled || r.ESN == "" {
+		return append(w, "robot "+esn+" is not enrolled on this pod")
+	}
+	if r.Quiet && !overrideQuiet {
+		w = append(w, "robot "+esn+" is in quiet mode: this alarm will not sound unless you allow it to override quiet mode")
+	}
+	if r.Paused {
+		w = append(w, "robot "+esn+" has alarms paused")
+	}
+	return w
+}
+
+func (e *Engine) apiList(w http.ResponseWriter, r *http.Request) {
+	filter := strings.TrimSpace(r.URL.Query().Get("robot"))
+	if filter != "" {
+		norm, err := NormalizeESN(filter)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		filter = norm
+	}
 	now := e.clock.Now()
 	robots := map[string]RobotView{}
-	for _, r := range e.robotViews() {
-		robots[r.ESN] = r
+	for _, rv := range e.robotViews() {
+		robots[rv.ESN] = rv
 	}
 	alarms := e.store.Alarms()
 	out := make([]AlarmView, 0, len(alarms))
 	for _, a := range alarms {
-		out = append(out, e.view(a, now, robots))
+		if filter == "" || a.TargetsRobot(filter) {
+			out = append(out, e.view(a, now, robots))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"alarms": out})
 }
@@ -213,10 +276,12 @@ func (e *Engine) apiState(w http.ResponseWriter, _ *http.Request) {
 	if len(events) > stateEvents {
 		events = events[len(events)-stateEvents:]
 	}
+	now := e.clock.Now()
 	loc := e.DefaultLocation()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"now":        e.clock.Now().UTC().Format(apiTimeLayout),
-		"timezone":   zoneLabel(loc, e.clock.Now()),
+		"now":        now.UTC().Format(apiTimeLayout),
+		"timezone":   zoneLabel(loc, now),
+		"config_rev": e.store.ConfigRev(),
 		"settings":   e.store.Settings(),
 		"robots":     e.robotViews(),
 		"sessions":   e.Sessions(),
@@ -369,39 +434,87 @@ func (e *Engine) apiUnskip(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) apiTest(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		ID    string `json:"id"`
-		Alarm *Alarm `json:"alarm"`
-		Robot string `json:"robot"`
-		Rule  int    `json:"rule"`
+		ID     string   `json:"id"`
+		Alarm  *Alarm   `json:"alarm"`
+		Robot  string   `json:"robot"`
+		Robots []string `json:"robots"`
+		Rule   int      `json:"rule"`
 	}
 	if !decodeBody(w, r, &b) {
 		return
 	}
-	var a Alarm
-	switch {
-	case b.Alarm != nil:
-		a = *b.Alarm
-	default:
-		stored, ok := e.store.Get(b.ID)
-		if !ok {
-			fail(w, http.StatusNotFound, ErrNotFound.Error())
-			return
-		}
-		a = stored
+	a, ok := e.loadTestAlarm(w, b.ID, b.Alarm)
+	if !ok {
+		return
 	}
 	if err := e.checkTones(a); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	esn := b.Robot
-	if esn == "" && len(a.Robots) > 0 {
-		esn = a.Robots[0]
+	targets := b.Robots
+	if len(targets) == 0 && b.Robot != "" {
+		targets = []string{b.Robot}
 	}
-	if err := e.RingNow(a, esn, b.Rule); err != nil {
+	started, err := e.RingNowTargets(a, targets, b.Rule)
+	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"started": true})
+	writeJSON(w, http.StatusOK, map[string]any{"started": true, "robots": started})
+}
+
+func (e *Engine) loadTestAlarm(w http.ResponseWriter, id string, body *Alarm) (Alarm, bool) {
+	if body != nil {
+		return *body, true
+	}
+	stored, ok := e.store.Get(id)
+	if !ok {
+		fail(w, http.StatusNotFound, ErrNotFound.Error())
+		return Alarm{}, false
+	}
+	return stored, true
+}
+
+func (e *Engine) apiRobotMeta(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Robot    string  `json:"robot"`
+		Nickname *string `json:"nickname"`
+		Paused   *bool   `json:"paused"`
+	}
+	if !decodeBody(w, r, &b) {
+		return
+	}
+	if b.Nickname == nil && b.Paused == nil {
+		fail(w, http.StatusBadRequest, "set nickname or paused")
+		return
+	}
+	norm, err := NormalizeESN(b.Robot)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := e.store.SetRobotMeta(norm, b.Nickname, b.Paused)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if b.Paused != nil && *b.Paused {
+		e.Dismiss(Selector{ESN: norm})
+	}
+	e.event("robot", nil, norm, robotMetaDetail(b.Nickname, b.Paused))
+	e.Wake()
+	writeJSON(w, http.StatusOK, map[string]any{"settings": saved, "robots": e.robotViews()})
+}
+
+func robotMetaDetail(nick *string, paused *bool) string {
+	var parts []string
+	if nick != nil {
+		parts = append(parts, fmt.Sprintf("nickname=%q", *nick))
+	}
+	if paused != nil {
+		parts = append(parts, fmt.Sprintf("paused=%v", *paused))
+	}
+	return strings.Join(parts, " ")
 }
 
 type selBody struct {
@@ -460,6 +573,13 @@ func (e *Engine) apiSettings(w http.ResponseWriter, r *http.Request) {
 	var s Settings
 	if !decodeBody(w, r, &s) {
 		return
+	}
+	cur := e.store.Settings()
+	if s.PausedRobots == nil {
+		s.PausedRobots = cur.PausedRobots
+	}
+	if s.RobotNames == nil {
+		s.RobotNames = cur.RobotNames
 	}
 	saved, err := e.store.SetSettings(s)
 	if err != nil {
@@ -524,15 +644,9 @@ func (e *Engine) apiToneDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, a := range e.store.Alarms() {
-		if a.Tone == b.ID {
+		if a.Tone == b.ID || ruleUsesTone(a.Rules, b.ID) {
 			fail(w, http.StatusConflict, "the alarm "+a.Name+" uses this tone")
 			return
-		}
-		for _, rl := range a.Rules {
-			if rl.Tone == b.ID {
-				fail(w, http.StatusConflict, "the alarm "+a.Name+" uses this tone in a rule")
-				return
-			}
 		}
 	}
 	switch err := e.tones.Delete(b.ID); {
@@ -544,4 +658,13 @@ func (e *Engine) apiToneDelete(w http.ResponseWriter, r *http.Request) {
 		e.event("tone", nil, "", "custom tone "+b.ID+" removed")
 		writeJSON(w, http.StatusOK, map[string]any{"tones": e.tones.List()})
 	}
+}
+
+func ruleUsesTone(rules []Rule, toneID string) bool {
+	for _, rl := range rules {
+		if rl.Tone == toneID {
+			return true
+		}
+	}
+	return false
 }

@@ -166,7 +166,6 @@ func classifyAlarmTalk(n string) voiceIntent {
 	}
 	n = relClauseRE.ReplaceAllString(n, " ")
 	if alarmClockRE.MatchString(n) {
-		// "set an alarm clock for seven" is an alarm; "what is an alarm clock" is not.
 		if !setVerbRE.MatchString(n) || !hasTimeOrRelative(n) {
 			return voiceIntent{}
 		}
@@ -178,6 +177,10 @@ func classifyAlarmTalk(n string) voiceIntent {
 	if m, ok := snoozeRequest(n); ok {
 		return voiceIntent{kind: vkSnooze, minutes: m}
 	}
+	return classifyAlarmVerb(n)
+}
+
+func classifyAlarmVerb(n string) voiceIntent {
 	all := strings.Contains(n, " all ") || strings.HasPrefix(n, "all ") || strings.HasSuffix(n, " all alarms") ||
 		strings.Contains(n, "every alarm") || strings.Contains(n, "all of my")
 	switch {
@@ -248,72 +251,167 @@ func (e *Engine) HandleVoice(esn, text string) (reply string, handled bool) {
 	if err != nil {
 		return "", false
 	}
-	active := e.Active(esn)
-	in := classifyVoice(text, active)
+	robots := e.robotViews()
+	cleaned, target := extractVoiceTargets(plainSpeech(text), esn, robots)
+	active := e.voiceTargetActive(esn, target)
+	in := classifyVoice(cleaned, active)
+	if in.kind == vkNone && target.explicit && alarmWordRE.MatchString(cleaned) {
+		in = classifyTargetOnlyPause(cleaned)
+	}
 	if in.kind == vkNone {
 		return "", false
 	}
-	if in.kind == vkCancel && active && e.cancelMeansStop(esn, in) {
+	if in.kind == vkCancel && active && e.cancelMeansStopTarget(esn, target, in) {
 		in.kind = vkStop
 	}
+	return e.dispatchVoice(esn, in, target, active, robots), true
+}
+
+func classifyTargetOnlyPause(n string) voiceIntent {
+	switch {
+	case pauseRE.MatchString(n):
+		return voiceIntent{kind: vkPause}
+	case resumeRE.MatchString(n):
+		return voiceIntent{kind: vkResume}
+	}
+	return voiceIntent{}
+}
+
+func (e *Engine) voiceTargetActive(speakingESN string, target voiceTarget) bool {
+	if !target.explicit {
+		return e.Active(speakingESN)
+	}
+	if target.allRobots {
+		return len(e.Sessions()) > 0
+	}
+	return e.anyActive(target.esns)
+}
+
+func (e *Engine) dispatchVoice(esn string, in voiceIntent, target voiceTarget, active bool, robots []RobotView) string {
 	now := e.clock.Now()
 	loc := e.DefaultLocation()
+	scopeESN := esn
+	if len(target.esns) == 1 {
+		scopeESN = target.esns[0]
+	}
 	switch in.kind {
 	case vkStop:
-		return e.voiceStop(esn, active), true
+		return e.voiceStopTarget(esn, target, active)
 	case vkSnooze:
-		return e.voiceSnooze(esn, in.minutes, active), true
+		return e.voiceSnoozeTarget(esn, target, in.minutes, active)
 	case vkSet:
-		return e.voiceSet(esn, in, now, loc), true
+		return e.voiceSetTarget(esn, in, target, now, loc)
 	case vkList:
-		return e.voiceList(esn, now, loc), true
+		return e.voiceListTarget(esn, target, now, loc)
 	case vkCancel:
-		return e.voiceCancel(esn, in, now, loc), true
+		return e.voiceCancel(scopeESN, in, now, loc)
 	case vkSkip:
-		return e.voiceSkip(esn, in, now, loc), true
+		return e.voiceSkip(scopeESN, in, now, loc)
 	case vkEnableOne:
-		return e.voiceEnableOne(esn), true
+		return e.voiceEnableOne(scopeESN)
+	case vkPause, vkResume:
+		if target.explicit && !target.allRobots {
+			return e.voiceSetPause(target, in.kind == vkPause, robots)
+		}
+		return e.voicePodPause(in.kind == vkPause)
 	default:
-		return e.voiceBulk(esn, in.kind), true
+		return e.voiceToggleAll(scopeESN, in.kind == vkEnableAll)
 	}
 }
 
-// cancelMeansStop: while an alarm rings on this robot, "cancel" with no day, or with a time that
-// names the ringing alarm, silences it. It does not switch the alarm off for every future day.
-func (e *Engine) cancelMeansStop(esn string, in voiceIntent) bool {
+func (e *Engine) cancelMeansStopTarget(esn string, target voiceTarget, in voiceIntent) bool {
 	if in.days.Relative != "" || in.days.Weekday != "" {
 		return false
 	}
 	if in.clock == nil {
 		return true
 	}
+	checkESNs := []string{esn}
+	if target.explicit && len(target.esns) > 0 {
+		checkESNs = target.esns
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, s := range e.sessions {
-		if s.snap.Robot == esn && !s.snap.Test && alarmHasClock(s.alarm, *in.clock) {
+		if s.snap.Test {
+			continue
+		}
+		if (target.allRobots || containsStr(checkESNs, s.snap.Robot)) && alarmHasClock(s.alarm, *in.clock) {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *Engine) voiceStop(esn string, active bool) string {
-	if !active {
-		return "Nothing is ringing."
+func containsStr(slice []string, want string) bool {
+	for _, s := range slice {
+		if s == want {
+			return true
+		}
 	}
-	e.Dismiss(Selector{ESN: esn})
-	e.waitCycleEnd(esn, cycleEndWait)
-	return "Okay. Alarm off."
+	return false
 }
 
-func (e *Engine) voiceSnooze(esn string, minutes int, active bool) string {
+func (e *Engine) voiceStopTarget(speakingESN string, target voiceTarget, active bool) string {
 	if !active {
 		return "Nothing is ringing."
 	}
-	res := e.Snooze(Selector{ESN: esn}, minutes)
-	if res.Snoozed > 0 {
-		e.waitCycleEnd(esn, cycleEndWait)
+	if !target.explicit {
+		for _, sel := range e.voiceSelectors(speakingESN) {
+			e.Dismiss(sel)
+		}
+		e.waitCycleEnd(speakingESN, cycleEndWait)
+		return "Okay. Alarm off."
 	}
+	if target.allRobots {
+		e.Dismiss(Selector{})
+		e.waitCycleEnd(speakingESN, cycleEndWait)
+		return "Okay. All ringing alarms are off."
+	}
+	for _, esn := range target.esns {
+		e.Dismiss(Selector{ESN: esn})
+	}
+	if containsStr(target.esns, speakingESN) {
+		e.waitCycleEnd(speakingESN, cycleEndWait)
+	}
+	return "Okay. Alarm off on " + e.targetLabels(target.esns) + "."
+}
+
+func (e *Engine) voiceSnoozeTarget(speakingESN string, target voiceTarget, minutes int, active bool) string {
+	if !active {
+		return "Nothing is ringing."
+	}
+	var res SnoozeResult
+	switch {
+	case !target.explicit:
+		for _, sel := range e.voiceSelectors(speakingESN) {
+			mergeSnooze(&res, e.Snooze(sel, minutes))
+		}
+	case target.allRobots:
+		res = e.Snooze(Selector{}, minutes)
+	default:
+		for _, esn := range target.esns {
+			mergeSnooze(&res, e.Snooze(Selector{ESN: esn}, minutes))
+		}
+	}
+	if res.Snoozed > 0 && (!target.explicit || target.allRobots || containsStr(target.esns, speakingESN)) {
+		e.waitCycleEnd(speakingESN, cycleEndWait)
+	}
+	return formatSnoozeReply(res)
+}
+
+func mergeSnooze(dst *SnoozeResult, add SnoozeResult) {
+	dst.Snoozed += add.Snoozed
+	dst.Refused += add.Refused
+	if dst.Minutes == 0 {
+		dst.Minutes = add.Minutes
+	}
+	if dst.Reason == "" {
+		dst.Reason = add.Reason
+	}
+}
+
+func formatSnoozeReply(res SnoozeResult) string {
 	switch {
 	case res.Snoozed > 0:
 		return fmt.Sprintf("Snoozed for %d %s.", res.Minutes, plural(res.Minutes, "minute"))
@@ -347,34 +445,49 @@ func describeWhen(at, now time.Time, loc *time.Location) string {
 	return clock + " on " + t.Format("January 2")
 }
 
-// alarmsFor lists the alarms that belong to a robot: ones that name it, or name none (every robot).
+// alarmsFor lists the alarms that belong to a robot: ones that name it (at alarm or rule level), or name none.
 func (e *Engine) alarmsFor(esn string, enabled bool) []Alarm {
 	var out []Alarm
 	for _, a := range e.store.Alarms() {
-		if a.Enabled != enabled {
-			continue
-		}
-		if len(a.Robots) == 0 {
+		if a.Enabled == enabled && a.TargetsRobot(esn) {
 			out = append(out, a)
-			continue
-		}
-		for _, r := range a.Robots {
-			if r == esn {
-				out = append(out, a)
-				break
-			}
 		}
 	}
 	return out
 }
 
-func (e *Engine) voiceList(esn string, now time.Time, loc *time.Location) string {
+func (e *Engine) alarmsForTarget(esn string, target voiceTarget, enabled bool) []Alarm {
+	if !target.explicit {
+		return e.alarmsFor(esn, enabled)
+	}
+	var out []Alarm
+	for _, a := range e.store.Alarms() {
+		if a.Enabled != enabled {
+			continue
+		}
+		if target.allRobots || matchesAnyTarget(a, target.esns) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func matchesAnyTarget(a Alarm, esns []string) bool {
+	for _, esn := range esns {
+		if a.TargetsRobot(esn) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) voiceListTarget(esn string, target voiceTarget, now time.Time, loc *time.Location) string {
 	type nf struct {
 		a  Alarm
 		at time.Time
 	}
 	var list []nf
-	for _, a := range e.alarmsFor(esn, true) {
+	for _, a := range e.alarmsForTarget(esn, target, true) {
 		if f, ok := a.NextFire(now, loc); ok {
 			list = append(list, nf{a, f.At})
 		}
@@ -398,57 +511,54 @@ func (e *Engine) voiceList(esn string, now time.Time, loc *time.Location) string
 	return lead + strings.Join(parts, ". Then: ") + "."
 }
 
-func (e *Engine) voiceBulk(esn string, kind voiceKind) string {
+func (e *Engine) voicePodPause(pause bool) string {
 	set := e.store.Settings()
-	switch kind {
-	case vkPause:
-		set.Paused = true
-		if _, err := e.store.SetSettings(set); err != nil {
+	set.Paused = pause
+	if _, err := e.store.SetSettings(set); err != nil {
+		if pause {
 			return "I could not pause the alarms."
 		}
+		return "I could not resume the alarms."
+	}
+	if pause {
 		e.Dismiss(Selector{})
 		e.Wake()
 		return "All alarms are paused."
-	case vkResume:
-		set.Paused = false
-		if _, err := e.store.SetSettings(set); err != nil {
-			return "I could not resume the alarms."
-		}
-		e.Wake()
-		return "Alarms are back on."
 	}
-	return e.voiceToggleAll(esn, kind == vkEnableAll)
+	e.Wake()
+	return "Alarms are back on."
 }
 
-// voiceToggleAll switches off (or back on) this robot's alarms. A bulk switch-off tags what it turned
-// off, and "turn on all" restores only those, so an alarm parked on purpose stays parked.
+// voiceToggleAll switches off (or back on) this robot's alarms in a single store save.
 func (e *Engine) voiceToggleAll(esn string, enable bool) string {
-	n := 0
 	now := e.clock.Now()
 	batch := "voice-" + now.UTC().Format("20060102T150405")
-	for _, a := range e.alarmsFor(esn, !enable) {
-		if enable && a.DisabledBy == "" {
-			continue
+	n, err := e.store.UpdateMany(now, func(a *Alarm) bool {
+		if a.Enabled == enable || !a.TargetsRobot(esn) {
+			return false
 		}
-		a.Enabled = enable
-		a.DisabledBy = ""
+		if enable && a.DisabledBy == "" {
+			return false
+		}
+		a.Enabled, a.DisabledBy = enable, ""
 		if !enable {
 			a.DisabledBy = batch
 		}
-		if _, err := e.store.Put(a, now); err == nil {
-			n++
-		}
+		return true
+	})
+	if err != nil {
+		return "I could not update the alarms."
 	}
 	if !enable {
 		e.Dismiss(Selector{ESN: esn})
 	}
 	e.Wake()
+	if n == 0 {
+		return "There was nothing to change."
+	}
 	verb := "turned off"
 	if enable {
 		verb = "turned back on"
-	}
-	if n == 0 {
-		return "There was nothing to change."
 	}
 	return fmt.Sprintf("I %s %d %s.", verb, n, plural(n, "alarm"))
 }
@@ -508,8 +618,6 @@ func askWhichAlarm(mine []Alarm) string {
 	return fmt.Sprintf("You have %d alarms. Say cancel the seven thirty alarm, or cancel all alarms.", len(mine))
 }
 
-// retireByVoice stops the alarm if it is ringing, then removes a voice-made one-off or switches
-// anything else off. The reply says when that means "off for every future day".
 func (e *Engine) retireByVoice(a Alarm, now time.Time, when string) string {
 	if err := e.retire(a, now); err != nil {
 		return "I could not cancel that alarm."
@@ -530,8 +638,6 @@ func pureOneOff(a Alarm) bool {
 	return len(a.Rules) > 0
 }
 
-// retire stops the alarm, then deletes a voice-made one-off or switches anything else off (it can be
-// turned back on).
 func (e *Engine) retire(a Alarm, now time.Time) error {
 	e.Dismiss(Selector{AlarmID: a.ID})
 	if a.AutoDelete && pureOneOff(a) {
@@ -585,8 +691,6 @@ func targetDate(d DaySpec, now time.Time, loc *time.Location) (string, string) {
 	return "", ""
 }
 
-// voiceSkipDay skips the occurrences that fall on one named day, instead of switching a repeating
-// alarm off for every day.
 func (e *Engine) voiceSkipDay(in voiceIntent, mine []Alarm, now time.Time, loc *time.Location) string {
 	date, words := targetDate(in.days, now, loc)
 	if date == "" {
@@ -608,8 +712,6 @@ func (e *Engine) voiceSkipDay(in voiceIntent, mine []Alarm, now time.Time, loc *
 	return fmt.Sprintf("Skipping %d %s %s.", skipped, plural(skipped, "alarm"), words)
 }
 
-// skipOnDate adds date to a's skip list when the alarm would ring that day; a one-off on that date is
-// cancelled instead. It reports whether anything changed.
 func (e *Engine) skipOnDate(a Alarm, date string, now time.Time) bool {
 	loc := a.Location(e.DefaultLocation())
 	day, err := time.ParseInLocation(dateLayout, date, loc)

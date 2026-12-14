@@ -15,12 +15,22 @@ type setResult struct {
 }
 
 func (e *Engine) voiceSet(esn string, in voiceIntent, now time.Time, loc *time.Location) string {
+	return e.voiceSetTarget(esn, in, voiceTarget{}, now, loc)
+}
+
+func (e *Engine) voiceSetTarget(esn string, in voiceIntent, target voiceTarget, now time.Time, loc *time.Location) string {
 	res := resolveSpokenG(in, now, loc)
 	if res.refuse != "" {
 		return res.refuse
 	}
+	robots, prefix := []string{esn}, "Alarm set for "
+	if target.allRobots {
+		robots, prefix = []string{}, "Alarm set on all robots for "
+	} else if len(target.esns) > 0 {
+		robots, prefix = target.esns, "Alarm set on "+e.targetLabels(target.esns)+" for "
+	}
 	a := Alarm{
-		Name: voiceAlarmName(in, res.rule), Enabled: true, Robots: []string{esn},
+		Name: voiceAlarmName(in, res.rule), Enabled: true, Robots: robots,
 		Rules: []Rule{res.rule}, AutoDelete: len(res.rule.Days) == 0,
 	}
 	if _, err := e.store.Put(a, now); err != nil {
@@ -28,17 +38,32 @@ func (e *Engine) voiceSet(esn string, in voiceIntent, now time.Time, loc *time.L
 		return "I could not save that alarm."
 	}
 	e.Wake()
-	reply := "Alarm set for " + res.spoken + "."
-	if res.guess != "" {
-		reply += " I guessed " + spellMeridiem(res.guess) + ". Say a m or p m to be exact."
+	return e.buildVoiceSetReply(prefix+res.spoken+".", res.guess, e.targets(a))
+}
+
+func (e *Engine) buildVoiceSetReply(base, guess string, targets []string) string {
+	reply := base
+	if guess != "" {
+		reply += " I guessed " + spellMeridiem(guess) + ". Say a m or p m to be exact."
 	}
-	if e.prov.Quiet(esn) {
+	if len(targets) == 1 && e.prov.Quiet(targets[0]) {
 		reply += " Quiet mode is on, so it will not sound unless you turn that off."
+	} else if len(targets) > 1 && anyQuiet(e.prov, targets) {
+		reply += " At least one robot has quiet mode on."
 	}
 	if e.store.Settings().Paused {
 		reply += " Alarms are paused right now."
 	}
 	return reply
+}
+
+func anyQuiet(prov Provider, esns []string) bool {
+	for _, esn := range esns {
+		if prov.Quiet(esn) {
+			return true
+		}
+	}
+	return false
 }
 
 func spellMeridiem(m string) string {

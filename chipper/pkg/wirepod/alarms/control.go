@@ -66,6 +66,27 @@ func (e *Engine) Active(esn string) bool {
 	return false
 }
 
+func (e *Engine) voiceSelectors(esn string) []Selector {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	seen := map[Selector]bool{}
+	var out []Selector
+	for _, s := range e.sessions {
+		if s.snap.Robot != esn || s.snap.Test || s.stop != "" {
+			continue
+		}
+		sel := Selector{AlarmID: s.snap.AlarmID}
+		if s.alarm.IndependentDismiss {
+			sel.ESN = esn
+		}
+		if !seen[sel] {
+			seen[sel] = true
+			out = append(out, sel)
+		}
+	}
+	return out
+}
+
 func poke(s *session) {
 	select {
 	case s.sig <- struct{}{}:
@@ -110,35 +131,7 @@ func (e *Engine) Snooze(sel Selector, minutes int) SnoozeResult {
 		if !sel.matches(s) || s.stop != "" || s.snap.State != StateRinging {
 			continue
 		}
-		if s.alarm.Snooze.Disabled {
-			res.Refused++
-			res.Reason = "snooze is turned off for this alarm"
-			continue
-		}
-		if s.snap.Snoozes >= s.alarm.Snooze.Max {
-			res.Refused++
-			res.Reason = "no snoozes left"
-			continue
-		}
-		m := minutes
-		if m <= 0 {
-			m = s.alarm.Snooze.Minutes
-		}
-		m = min(max(m, 1), maxSnoozeMin)
-		s.snoozeAt = now.Add(time.Duration(m) * time.Minute)
-		s.snap.SnoozeUntil = s.snoozeAt
-		s.snap.State = StateSnoozed
-		s.snap.Snoozes++
-		if s.cancel != nil {
-			s.cancel()
-		}
-		poke(s)
-		res.Snoozed++
-		res.Minutes = m
-		al, robot, used := s.alarm, s.snap.Robot, s.snap.Snoozes
-		events = append(events, func() {
-			e.event("snoozed", &al, robot, fmt.Sprintf("for %d minutes (snooze %d of %d)", m, used, al.Snooze.Max))
-		})
+		e.applySessionSnoozeLocked(s, minutes, now, &res, &events)
 	}
 	e.mu.Unlock()
 	for _, f := range events {
@@ -150,27 +143,82 @@ func (e *Engine) Snooze(sel Selector, minutes int) SnoozeResult {
 	return res
 }
 
+func (e *Engine) applySessionSnoozeLocked(s *session, minutes int, now time.Time, res *SnoozeResult, events *[]func()) {
+	if s.alarm.Snooze.Disabled {
+		res.Refused++
+		res.Reason = "snooze is turned off for this alarm"
+		return
+	}
+	if s.snap.Snoozes >= s.alarm.Snooze.Max {
+		res.Refused++
+		res.Reason = "no snoozes left"
+		return
+	}
+	m := minutes
+	if m <= 0 {
+		m = s.alarm.Snooze.Minutes
+	}
+	m = min(max(m, 1), maxSnoozeMin)
+	s.snoozeAt = now.Add(time.Duration(m) * time.Minute)
+	s.snap.SnoozeUntil = s.snoozeAt
+	s.snap.State = StateSnoozed
+	s.snap.Snoozes++
+	if s.cancel != nil {
+		s.cancel()
+	}
+	poke(s)
+	res.Snoozed++
+	res.Minutes = m
+	al, robot, used := s.alarm, s.snap.Robot, s.snap.Snoozes
+	*events = append(*events, func() {
+		e.event("snoozed", &al, robot, fmt.Sprintf("for %d minutes (snooze %d of %d)", m, used, al.Snooze.Max))
+	})
+}
+
 // RingNow starts a one-cycle test ring of a (saved or unsaved) alarm on esn using rule's tone and
 // message overrides. It returns once the session has started; failures are reported as events.
 func (e *Engine) RingNow(a Alarm, esn string, rule int) error {
+	if _, err := NormalizeESN(esn); err != nil {
+		return err
+	}
+	_, err := e.RingNowTargets(a, []string{esn}, rule)
+	return err
+}
+
+// RingNowTargets starts a one-cycle test ring on the given robots, or all rule targets if empty.
+func (e *Engine) RingNowTargets(a Alarm, robots []string, rule int) ([]string, error) {
 	if e.ctx == nil || e.ctx.Err() != nil {
-		return errors.New("alarm engine is not running")
+		return nil, errors.New("alarm engine is not running")
 	}
 	norm, err := Normalize(a)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	norm.ID = firstNonEmpty(a.ID, "preview")
-	if esn, err = NormalizeESN(esn); err != nil {
-		return err
-	}
 	if rule < 0 || rule >= len(norm.Rules) {
 		rule = 0
 	}
+	targets, err := e.resolveTestTargets(norm, robots, rule)
+	if err != nil {
+		return nil, err
+	}
 	now := e.clock.Now()
-	e.event("test", &norm, esn, "test ring requested")
-	e.startSession(norm, rule, esn, now, now, true, nil)
-	return nil
+	for _, esn := range targets {
+		e.event("test", &norm, esn, "test ring requested")
+		e.startSession(norm, rule, esn, now, now, true, nil)
+	}
+	return targets, nil
+}
+
+func (e *Engine) resolveTestTargets(norm Alarm, robots []string, rule int) ([]string, error) {
+	if len(robots) > 0 {
+		return normalizeRobots(robots)
+	}
+	targets := e.ruleTargets(norm, rule)
+	if len(targets) == 0 {
+		return nil, errors.New("no robots to test on")
+	}
+	return targets, nil
 }
 
 const cycleEndWait = 2 * time.Second

@@ -26,16 +26,18 @@ type Engine struct {
 	prov  Provider
 	clock Clock
 
-	mu        sync.Mutex
-	sessions  map[string]*session
-	quietMu   sync.Mutex
-	quietRefs map[string]int
-	persistMu sync.Mutex
-	wake      chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	started   bool
+	mu            sync.Mutex
+	sessions      map[string]*session
+	lastMissedAt  time.Time
+	lastMissedRev uint64
+	quietMu       sync.Mutex
+	quietRefs     map[string]int
+	persistMu     sync.Mutex
+	wake          chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	started       bool
 }
 
 type session struct {
@@ -77,7 +79,7 @@ func (e *Engine) Now() time.Time { return e.clock.Now() }
 // DefaultLocation is the pod-wide zone: the configured one, else the process's local zone.
 func (e *Engine) DefaultLocation() *time.Location {
 	if tz := e.store.Settings().Timezone; tz != "" {
-		if l, err := time.LoadLocation(tz); err == nil {
+		if l, err := cachedLocation(tz); err == nil {
 			return l
 		}
 	}
@@ -167,6 +169,7 @@ func (e *Engine) scan(now time.Time) {
 	set := e.store.Settings()
 	grace := time.Duration(set.GraceSec) * time.Second
 	loc := e.DefaultLocation()
+	missedSince := e.missedWindowStart(now, e.store.ConfigRev())
 	for _, a := range e.store.Alarms() {
 		if !a.Enabled {
 			continue
@@ -179,14 +182,31 @@ func (e *Engine) scan(now time.Time) {
 				e.recordPassed(a, f, now, "alarms are paused")
 				continue
 			}
-			e.fire(a, f, now)
+			e.fire(a, f, now, set)
 		}
-		for _, f := range a.Missed(now.Add(-missedLookback), now, grace, loc) {
+		for _, f := range a.Missed(missedSince, now, grace, loc) {
 			if !e.store.Fired(f.Key) {
 				e.recordPassed(a, f, now, "the pod was not running or the grace window had passed")
 			}
 		}
 	}
+	e.mu.Lock()
+	e.lastMissedAt, e.lastMissedRev = now, e.store.ConfigRev()
+	e.mu.Unlock()
+}
+
+func (e *Engine) missedWindowStart(now time.Time, rev uint64) time.Time {
+	full := now.Add(-missedLookback)
+	e.mu.Lock()
+	prevAt, prevRev := e.lastMissedAt, e.lastMissedRev
+	e.mu.Unlock()
+	if prevAt.IsZero() || prevRev != rev || !now.After(prevAt) {
+		return full
+	}
+	if delta := prevAt.Add(-time.Minute); delta.After(full) {
+		return delta
+	}
+	return full
 }
 
 func (e *Engine) recordPassed(a Alarm, f Fire, now time.Time, why string) {
@@ -214,28 +234,99 @@ func (e *Engine) targets(a Alarm) []string {
 	return out
 }
 
-func (e *Engine) fire(a Alarm, f Fire, now time.Time) {
-	if err := e.store.MarkFired(f.Key, f.At, now); err != nil {
+func (e *Engine) ruleTargets(a Alarm, ruleIdx int) []string {
+	if ruleIdx >= 0 && ruleIdx < len(a.Rules) && len(a.Rules[ruleIdx].Robots) > 0 {
+		return a.Rules[ruleIdx].Robots
+	}
+	return e.targets(a)
+}
+
+func (e *Engine) fire(a Alarm, f Fire, now time.Time, set Settings) {
+	late := lateText(now, f.At)
+	targets := e.ruleTargets(a, f.Rule)
+	if len(targets) == 0 {
+		_ = e.store.MarkFired(f.Key, f.At, now)
+		e.event("error", &a, "", "no robots to ring"+late)
+		return
+	}
+	created, events := e.stageFireSessions(a, f, now, set, targets, late)
+	e.mu.Lock()
+	snaps := e.collectSnapsLocked()
+	e.mu.Unlock()
+	if err := e.store.RecordFire(f.Key, f.At, now, events, snaps); err != nil {
+		e.abortStagedSessions(created)
 		Logf("not ringing %s: could not record the fire: %v", a.Name, err)
 		e.event("error", &a, "", "could not persist the fire record, so the alarm did not ring")
 		return
 	}
-	late := ""
-	if d := now.Sub(f.At); d > lateNote {
-		late = fmt.Sprintf(" (%s late)", d.Round(time.Second))
+	for _, ev := range events {
+		Logf("%s robot=%s %s", ev.Kind, ev.Robot, ev.Detail)
 	}
-	targets := e.targets(a)
-	if len(targets) == 0 {
-		e.event("error", &a, "", "no robots to ring"+late)
-		return
-	}
-	for _, esn := range targets {
-		e.event("fired", &a, esn, fmt.Sprintf("%s rule %d%s", a.Name, f.Rule+1, late))
-		e.startSession(a, f.Rule, esn, f.At, now, false, nil)
+	for _, s := range created {
+		go e.run(s)
 	}
 	if _, more := a.NextFire(f.At, e.DefaultLocation()); !more && !a.AutoDelete {
 		e.disableAfterLast(a)
 	}
+}
+
+func lateText(now, fireAt time.Time) string {
+	if d := now.Sub(fireAt); d > lateNote {
+		return fmt.Sprintf(" (%s late)", d.Round(time.Second))
+	}
+	return ""
+}
+
+func (e *Engine) stageFireSessions(a Alarm, f Fire, now time.Time, set Settings, targets []string, late string) ([]*session, []Event) {
+	var created []*session
+	events := make([]Event, 0, len(targets))
+	e.mu.Lock()
+	for _, esn := range targets {
+		if set.IsRobotPaused(esn) {
+			events = append(events, Event{At: now, Kind: "suppressed", AlarmID: a.ID, Alarm: a.Name,
+				Robot: esn, Detail: "alarms are paused on this robot"})
+			continue
+		}
+		key := sessionKey(a.ID, esn)
+		if _, busy := e.sessions[key]; busy {
+			events = append(events, Event{At: now, Kind: "coalesced", AlarmID: a.ID, Alarm: a.Name,
+				Robot: esn, Detail: "already ringing; the new fire was merged into the live session"})
+			continue
+		}
+		s := newSession(key, a, f.Rule, esn, f.At, now, false, nil)
+		e.sessions[key] = s
+		e.wg.Add(1)
+		created = append(created, s)
+		events = append(events, Event{At: now, Kind: "fired", AlarmID: a.ID, Alarm: a.Name,
+			Robot: esn, Detail: fmt.Sprintf("%s rule %d%s", a.Name, f.Rule+1, late)})
+	}
+	e.mu.Unlock()
+	return created, events
+}
+
+func (e *Engine) abortStagedSessions(created []*session) {
+	if len(created) == 0 {
+		return
+	}
+	e.mu.Lock()
+	for _, s := range created {
+		delete(e.sessions, s.key)
+		e.wg.Done()
+	}
+	e.mu.Unlock()
+}
+
+func newSession(key string, a Alarm, rule int, esn string, fireAt, now time.Time, test bool, resume *SessionSnap) *session {
+	s := &session{key: key, alarm: a, fireAt: fireAt, sig: make(chan struct{}, 1)}
+	s.snap = SessionSnap{AlarmID: a.ID, Robot: esn, Rule: rule, State: StateRinging,
+		StartedAt: now, WindowStart: now, Test: test}
+	if resume != nil {
+		s.snap = *resume
+		if s.snap.State == StateSnoozed {
+			s.snoozeAt = s.snap.SnoozeUntil
+		}
+	}
+	return s
 }
 
 func (e *Engine) disableAfterLast(a Alarm) {
@@ -269,15 +360,7 @@ func (e *Engine) startSession(a Alarm, rule int, esn string, fireAt, now time.Ti
 	if test {
 		key = "test|" + key
 	}
-	s := &session{key: key, alarm: a, fireAt: fireAt, sig: make(chan struct{}, 1)}
-	s.snap = SessionSnap{AlarmID: a.ID, Robot: esn, Rule: rule, State: StateRinging,
-		StartedAt: now, WindowStart: now, Test: test}
-	if resume != nil {
-		s.snap = *resume
-		if s.snap.State == StateSnoozed {
-			s.snoozeAt = s.snap.SnoozeUntil
-		}
-	}
+	s := newSession(key, a, rule, esn, fireAt, now, test, resume)
 	e.mu.Lock()
 	if _, busy := e.sessions[key]; busy {
 		e.mu.Unlock()
@@ -334,16 +417,22 @@ func (e *Engine) signalState(s *session) (stop string, snoozed bool) {
 
 func (e *Engine) ringWindow(s *session) (string, bool) {
 	e.mu.Lock()
+	needPersist := s.snap.State != StateRinging || s.snap.WindowStart.IsZero()
 	if s.snap.State != StateRinging {
 		s.snap.State = StateRinging
 	}
-	start := s.snap.WindowStart
-	if start.IsZero() {
-		start = e.clock.Now()
+	if s.snap.WindowStart.IsZero() {
+		s.snap.WindowStart = e.clock.Now()
 	}
-	s.snap.WindowStart = start
+	start := s.snap.WindowStart
 	e.mu.Unlock()
-	e.persist()
+	if needPersist {
+		e.persist()
+	}
+	return e.ringLoop(s, start)
+}
+
+func (e *Engine) ringLoop(s *session, start time.Time) (string, bool) {
 	repeat := time.Duration(s.alarm.Ring.RepeatSec) * time.Second
 	limit := time.Duration(s.alarm.Ring.MaxSec) * time.Second
 	maxCycles := s.alarm.Ring.MaxSec/s.alarm.Ring.RepeatSec + 2
@@ -417,6 +506,18 @@ func (e *Engine) ringCycle(s *session, cycle int) error {
 	return e.prov.Ring(ctx, plan)
 }
 
+func (e *Engine) robotDisplayName(esn string) string {
+	if nick := e.store.Settings().RobotNames[esn]; nick != "" {
+		return nick
+	}
+	if n, ok := e.prov.(RobotNamer); ok {
+		if hw := strings.TrimSpace(n.Name(esn)); hw != "" {
+			return hw
+		}
+	}
+	return esn
+}
+
 func (e *Engine) buildPlan(s *session, cycle, ruleIdx, snoozes int, robot string) RingPlan {
 	a := s.alarm
 	rule := Rule{}
@@ -432,20 +533,25 @@ func (e *Engine) buildPlan(s *session, cycle, ruleIdx, snoozes int, robot string
 		}
 		pcm, _ = e.tones.PCM(defaultTone)
 	}
+	vol := effectiveVolume(a, rule, robot, cycle)
+	loc := a.Location(e.DefaultLocation())
+	msg := ExpandMessageForRobot(firstNonEmpty(rule.Message, a.Message), a, s.fireAt, loc, snoozes, e.robotDisplayName(robot))
+	return RingPlan{ESN: robot, PCM: pcm, Volume: vol, Say: msg, OverrideQuiet: a.OverrideQuiet, Test: s.snap.Test}
+}
+
+func effectiveVolume(a Alarm, rule Rule, robot string, cycle int) int {
 	vol := a.Volume
+	if rv := a.RobotVolumes[robot]; rv > 0 {
+		vol = rv
+	}
 	if rule.Volume > 0 {
 		vol = rule.Volume
 	}
 	if a.Ring.Escalate {
-		pct := 40 + 15*cycle
-		if pct > 100 {
-			pct = 100
-		}
+		pct := min(40+15*cycle, 100)
 		vol = max(1, vol*pct/100)
 	}
-	loc := a.Location(e.DefaultLocation())
-	msg := ExpandMessage(firstNonEmpty(rule.Message, a.Message), a, s.fireAt, loc, snoozes)
-	return RingPlan{ESN: robot, PCM: pcm, Volume: vol, Say: msg, OverrideQuiet: a.OverrideQuiet, Test: s.snap.Test}
+	return vol
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -528,20 +634,25 @@ func (e *Engine) removeFinishedOneOff(fired Alarm) {
 	}
 }
 
-func (e *Engine) persist() {
-	e.persistMu.Lock()
-	defer e.persistMu.Unlock()
-	e.mu.Lock()
+func (e *Engine) collectSnapsLocked() []SessionSnap {
 	snaps := make([]SessionSnap, 0, len(e.sessions))
 	for _, s := range e.sessions {
 		if !s.snap.Test {
 			snaps = append(snaps, s.snap)
 		}
 	}
-	e.mu.Unlock()
 	sort.Slice(snaps, func(i, j int) bool {
 		return sessionKey(snaps[i].AlarmID, snaps[i].Robot) < sessionKey(snaps[j].AlarmID, snaps[j].Robot)
 	})
+	return snaps
+}
+
+func (e *Engine) persist() {
+	e.persistMu.Lock()
+	defer e.persistMu.Unlock()
+	e.mu.Lock()
+	snaps := e.collectSnapsLocked()
+	e.mu.Unlock()
 	if e.ctx != nil && e.ctx.Err() != nil {
 		return // shutting down: keep the last persisted view so the sessions can resume
 	}

@@ -34,7 +34,7 @@ func (a Alarm) skips(date string) bool {
 // Location resolves the zone an alarm runs in: its own, else def.
 func (a Alarm) Location(def *time.Location) *time.Location {
 	if a.Timezone != "" {
-		if l, err := time.LoadLocation(a.Timezone); err == nil {
+		if l, err := cachedLocation(a.Timezone); err == nil {
 			return l
 		}
 	}
@@ -104,16 +104,77 @@ func (a Alarm) Candidates(from, to time.Time, def *time.Location) []Fire {
 
 // NextFire is the earliest unskipped occurrence strictly after t.
 func (a Alarm) NextFire(t time.Time, def *time.Location) (Fire, bool) {
-	horizon := time.Duration(nextFireSearchDays) * 24 * time.Hour
-	if hasDateRule(a) {
-		horizon = 366 * 24 * time.Hour
+	loc := a.Location(def)
+	if !hasDays(a) {
+		return a.nextDateOnlyFire(t, loc)
 	}
-	for _, f := range a.Candidates(t, t.Add(horizon), def) {
-		if !f.Skipped {
-			return f, true
+	horizonDays := nextFireSearchDays
+	if hasDateRule(a) {
+		horizonDays = 366
+	}
+	limit := t.Add(time.Duration(horizonDays) * 24 * time.Hour)
+	first := t.In(loc).AddDate(0, 0, -1)
+	day := time.Date(first.Year(), first.Month(), first.Day(), 12, 0, 0, 0, loc)
+	var best Fire
+	found, foundStep := false, 0
+	for step := 0; step <= horizonDays+2; step++ {
+		if found && step > foundStep+1 {
+			break
+		}
+		if f, ok := a.bestDayFire(day, t, limit, loc); ok && (!found || f.At.Before(best.At)) {
+			if !found {
+				foundStep = step
+			}
+			best, found = f, true
+		}
+		day = day.AddDate(0, 0, 1)
+	}
+	return best, found
+}
+
+func (a Alarm) bestDayFire(day, from, limit time.Time, loc *time.Location) (Fire, bool) {
+	date := day.Format(dateLayout)
+	if a.skips(date) {
+		return Fire{}, false
+	}
+	var best Fire
+	found := false
+	for i, r := range a.Rules {
+		at, ok := ruleInstant(r, day, loc)
+		if !ok || !at.After(from) || at.After(limit) {
+			continue
+		}
+		if !found || at.Before(best.At) {
+			best = Fire{At: at, Rule: i, Date: date, Key: fmt.Sprintf("%s|%d|%s|%s", a.ID, i, date, r.Time)}
+			found = true
 		}
 	}
-	return Fire{}, false
+	return best, found
+}
+
+func (a Alarm) nextDateOnlyFire(t time.Time, loc *time.Location) (Fire, bool) {
+	limit := t.Add(366 * 24 * time.Hour)
+	var best Fire
+	found := false
+	for i, r := range a.Rules {
+		if r.Date == "" || a.skips(r.Date) {
+			continue
+		}
+		parsed, err := time.ParseInLocation(dateLayout, r.Date, loc)
+		if err != nil {
+			continue
+		}
+		noon := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 12, 0, 0, 0, loc)
+		at, ok := ruleInstant(r, noon, loc)
+		if !ok || !at.After(t) || at.After(limit) {
+			continue
+		}
+		if !found || at.Before(best.At) {
+			best = Fire{At: at, Rule: i, Date: r.Date, Key: fmt.Sprintf("%s|%d|%s|%s", a.ID, i, r.Date, r.Time)}
+			found = true
+		}
+	}
+	return best, found
 }
 
 func hasDateRule(a Alarm) bool {

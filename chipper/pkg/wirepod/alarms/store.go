@@ -45,11 +45,13 @@ type stateFile struct {
 // Store persists alarms (alarms.json) and runtime state (alarmState.json) under one directory.
 // Every mutation is written atomically before it returns.
 type Store struct {
-	mu      sync.Mutex
-	dir     string
-	cfg     configFile
-	state   stateFile
-	loadErr string
+	mu        sync.Mutex
+	dir       string
+	cfg       configFile
+	cfgRev    uint64
+	state     stateFile
+	lastState []byte
+	loadErr   string
 }
 
 // OpenStore loads the store at dir, creating the directory if needed. A file that cannot be
@@ -61,11 +63,16 @@ func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("alarm store: %w", err)
 	}
-	s := &Store{dir: dir}
-	s.cfg = configFile{Version: schemaVersion, Settings: Settings{GraceSec: defaultGraceSec}}
-	s.state = stateFile{Version: schemaVersion, Fired: map[string]time.Time{}}
+	s := &Store{
+		dir:    dir,
+		cfgRev: 1,
+		cfg:    configFile{Version: schemaVersion, Settings: Settings{GraceSec: defaultGraceSec}},
+		state:  stateFile{Version: schemaVersion, Fired: map[string]time.Time{}},
+	}
 	s.loadInto(configFileName, &s.cfg)
-	s.loadInto(stateFileName, &s.state)
+	if stateBytes := s.loadInto(stateFileName, &s.state); stateBytes != nil {
+		s.lastState = stateBytes
+	}
 	if s.state.Fired == nil {
 		s.state.Fired = map[string]time.Time{}
 	}
@@ -78,11 +85,11 @@ func OpenStore(dir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) loadInto(name string, v any) {
+func (s *Store) loadInto(name string, v any) []byte {
 	path := filepath.Join(s.dir, name)
 	data, err := readLimited(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
 	if err == nil {
 		err = json.Unmarshal(data, v)
@@ -93,7 +100,9 @@ func (s *Store) loadInto(name string, v any) {
 			aside = "(could not move aside: " + rerr.Error() + ")"
 		}
 		s.loadErr += fmt.Sprintf(" %s unreadable (%v), kept as %s;", name, err, aside)
+		return nil
 	}
+	return data
 }
 
 func readLimited(path string) ([]byte, error) {
@@ -105,6 +114,13 @@ func readLimited(path string) ([]byte, error) {
 		return nil, fmt.Errorf("file is %d bytes, limit %d", st.Size(), maxFileBytes)
 	}
 	return os.ReadFile(path)
+}
+
+// ConfigRev returns a monotonically increasing revision incremented on every config mutation.
+func (s *Store) ConfigRev() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfgRev
 }
 
 // LoadError reports files that were unreadable at open time ("" when clean).
@@ -166,7 +182,11 @@ func (s *Store) saveConfigLocked() error {
 	if int64(buf.Len()) > maxFileBytes {
 		return errTooLarge
 	}
-	return atomicWrite(filepath.Join(s.dir, configFileName), buf.Bytes(), 0o600)
+	if err := atomicWrite(filepath.Join(s.dir, configFileName), buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	s.cfgRev++
+	return nil
 }
 
 func (s *Store) saveStateLocked() error {
@@ -174,7 +194,14 @@ func (s *Store) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(s.dir, stateFileName), b, 0o600)
+	if len(s.lastState) > 0 && bytes.Equal(b, s.lastState) {
+		return nil
+	}
+	if err = atomicWrite(filepath.Join(s.dir, stateFileName), b, 0o600); err != nil {
+		return err
+	}
+	s.lastState = b
+	return nil
 }
 
 func newID() (string, error) {
@@ -209,6 +236,66 @@ func (s *Store) SetSettings(in Settings) (Settings, error) {
 	return st, nil
 }
 
+// SetRobotMeta atomically updates per-robot nickname and/or pause state for esn.
+func (s *Store) SetRobotMeta(esn string, nickname *string, paused *bool) (Settings, error) {
+	norm, err := NormalizeESN(esn)
+	if err != nil {
+		return Settings{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg.Settings
+	if nickname != nil {
+		next.RobotNames = cloneMapString(next.RobotNames)
+		if *nickname == "" {
+			delete(next.RobotNames, norm)
+		} else {
+			if next.RobotNames == nil {
+				next.RobotNames = map[string]string{}
+			}
+			next.RobotNames[norm] = *nickname
+		}
+	}
+	if paused != nil {
+		next.PausedRobots = toggleRobotList(next.PausedRobots, norm, *paused)
+	}
+	st, err := NormalizeSettings(next)
+	if err != nil {
+		return s.cfg.Settings, err
+	}
+	old := s.cfg.Settings
+	s.cfg.Settings = st
+	if err = s.saveConfigLocked(); err != nil {
+		s.cfg.Settings = old
+		return old, err
+	}
+	return st, nil
+}
+
+func cloneMapString(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func toggleRobotList(in []string, esn string, include bool) []string {
+	out := make([]string, 0, len(in)+1)
+	for _, r := range in {
+		if r != esn {
+			out = append(out, r)
+		}
+	}
+	if include {
+		out = append(out, esn)
+	}
+	return out
+}
+
 // Alarms returns a copy of every alarm, ordered by name then id.
 func (s *Store) Alarms() []Alarm {
 	s.mu.Lock()
@@ -239,57 +326,103 @@ func (s *Store) Get(id string) (Alarm, bool) {
 // Put creates (empty ID) or replaces (existing ID) an alarm. The alarm is validated; UpdatedAt is
 // set to now, which also stops the edit from retroactively firing an earlier time today.
 func (s *Store) Put(in Alarm, now time.Time) (Alarm, error) {
-	in.SkipDates = pruneSkipDates(in.SkipDates, now)
-	a, err := Normalize(in)
+	a, err := preparePut(in, now)
 	if err != nil {
 		return a, err
-	}
-	if a.Enabled {
-		a.DisabledBy = "" // only a bulk switch-off may leave a marker, and it is gone once the alarm is on
-	}
-	if hasDays(a) {
-		a.AutoDelete = false // a voice one-off that was edited into a recurring alarm is no longer a one-off
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if in.ID != "" && !idPatternOK(in.ID) {
 		return a, errors.New("invalid alarm id")
 	}
-	idx := -1
-	for i, e := range s.cfg.Alarms {
-		if in.ID != "" && e.ID == in.ID {
-			idx = i
-		}
-	}
+	idx := s.findIndexLocked(in.ID)
 	if in.ID != "" && idx < 0 {
 		return a, ErrNotFound
 	}
 	old := append([]Alarm(nil), s.cfg.Alarms...)
-	if idx < 0 {
-		if len(s.cfg.Alarms) >= maxAlarms {
-			return a, fmt.Errorf("at most %d alarms", maxAlarms)
-		}
-		if a.ID, err = s.freshIDLocked(); err != nil {
-			return a, err
-		}
-		a.CreatedAt = now
-		s.cfg.Alarms = append(s.cfg.Alarms, a)
-	} else {
-		a.ID = in.ID
-		a.CreatedAt = s.cfg.Alarms[idx].CreatedAt
-		s.cfg.Alarms[idx] = a
-	}
-	a.UpdatedAt = now
-	for i := range s.cfg.Alarms {
-		if s.cfg.Alarms[i].ID == a.ID {
-			s.cfg.Alarms[i].UpdatedAt = now
-		}
+	if err = s.applyPutLocked(&a, in.ID, idx, now); err != nil {
+		return a, err
 	}
 	if err = s.saveConfigLocked(); err != nil {
 		s.cfg.Alarms = old
 		return a, err
 	}
 	return a, nil
+}
+
+func preparePut(in Alarm, now time.Time) (Alarm, error) {
+	in.SkipDates = pruneSkipDates(in.SkipDates, now)
+	a, err := Normalize(in)
+	if err != nil {
+		return a, err
+	}
+	if a.Enabled {
+		a.DisabledBy = ""
+	}
+	if hasDays(a) {
+		a.AutoDelete = false
+	}
+	return a, nil
+}
+
+func (s *Store) findIndexLocked(id string) int {
+	if id == "" {
+		return -1
+	}
+	for i, e := range s.cfg.Alarms {
+		if e.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *Store) applyPutLocked(a *Alarm, origID string, idx int, now time.Time) error {
+	if idx < 0 {
+		if len(s.cfg.Alarms) >= maxAlarms {
+			return fmt.Errorf("at most %d alarms", maxAlarms)
+		}
+		id, err := s.freshIDLocked()
+		if err != nil {
+			return err
+		}
+		a.ID, a.CreatedAt, a.UpdatedAt = id, now, now
+		s.cfg.Alarms = append(s.cfg.Alarms, *a)
+		return nil
+	}
+	a.ID, a.CreatedAt, a.UpdatedAt = origID, s.cfg.Alarms[idx].CreatedAt, now
+	s.cfg.Alarms[idx] = *a
+	return nil
+}
+
+// UpdateMany transforms matching alarms in a single config save.
+func (s *Store) UpdateMany(now time.Time, fn func(a *Alarm) bool) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := append([]Alarm(nil), s.cfg.Alarms...)
+	changed := 0
+	for i := range s.cfg.Alarms {
+		cand := s.cfg.Alarms[i]
+		if !fn(&cand) {
+			continue
+		}
+		norm, err := preparePut(cand, now)
+		if err != nil {
+			s.cfg.Alarms = old
+			return 0, err
+		}
+		norm.ID, norm.CreatedAt, norm.UpdatedAt = cand.ID, s.cfg.Alarms[i].CreatedAt, now
+		s.cfg.Alarms[i] = norm
+		changed++
+	}
+	if changed == 0 {
+		return 0, nil
+	}
+	if err := s.saveConfigLocked(); err != nil {
+		s.cfg.Alarms = old
+		return 0, err
+	}
+	return changed, nil
 }
 
 func idPatternOK(id string) bool { return idPattern.MatchString(id) }
@@ -322,13 +455,7 @@ func (s *Store) freshIDLocked() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		taken := false
-		for _, e := range s.cfg.Alarms {
-			if e.ID == id {
-				taken = true
-			}
-		}
-		if !taken {
+		if s.findIndexLocked(id) < 0 {
 			return id, nil
 		}
 	}
@@ -339,12 +466,7 @@ func (s *Store) freshIDLocked() (string, error) {
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	idx := -1
-	for i, e := range s.cfg.Alarms {
-		if e.ID == id {
-			idx = i
-		}
-	}
+	idx := s.findIndexLocked(id)
 	if idx < 0 {
 		return ErrNotFound
 	}
@@ -367,12 +489,36 @@ func (s *Store) Fired(key string) bool {
 
 // MarkFired records key and prunes records older than firedKeepFor (bounded at maxFiredKeys).
 func (s *Store) MarkFired(key string, at, now time.Time) error {
+	return s.RecordFire(key, at, now, nil, s.Sessions())
+}
+
+// RecordFire atomically persists a fired key, events, and live session snapshots in one write.
+func (s *Store) RecordFire(key string, at, now time.Time, events []Event, snaps []SessionSnap) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	previous := make(map[string]time.Time, len(s.state.Fired))
-	for k, v := range s.state.Fired {
-		previous[k] = v
+	prevFired := cloneFired(s.state.Fired)
+	prevEvents := append([]Event(nil), s.state.Events...)
+	prevSnaps := append([]SessionSnap(nil), s.state.Sessions...)
+
+	s.recordFiredLocked(key, at, now)
+	s.appendEventsLocked(events)
+	s.state.Sessions = append([]SessionSnap(nil), snaps...)
+	if err := s.saveStateLocked(); err != nil {
+		s.state.Fired, s.state.Events, s.state.Sessions = prevFired, prevEvents, prevSnaps
+		return err
 	}
+	return nil
+}
+
+func cloneFired(in map[string]time.Time) map[string]time.Time {
+	out := make(map[string]time.Time, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) recordFiredLocked(key string, at, now time.Time) {
 	s.state.Fired[key] = at
 	for k, v := range s.state.Fired {
 		if now.Sub(v) > firedKeepFor {
@@ -388,11 +534,16 @@ func (s *Store) MarkFired(key string, at, now time.Time) error {
 		}
 		delete(s.state.Fired, oldest)
 	}
-	if err := s.saveStateLocked(); err != nil {
-		s.state.Fired = previous
-		return err
+}
+
+func (s *Store) appendEventsLocked(events []Event) {
+	if len(events) == 0 {
+		return
 	}
-	return nil
+	s.state.Events = append(s.state.Events, events...)
+	if len(s.state.Events) > maxEvents {
+		s.state.Events = append([]Event(nil), s.state.Events[len(s.state.Events)-maxEvents:]...)
+	}
 }
 
 // Sessions returns the persisted live sessions.
@@ -406,19 +557,26 @@ func (s *Store) Sessions() []SessionSnap {
 func (s *Store) SaveSessions(snaps []SessionSnap) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := append([]SessionSnap(nil), s.state.Sessions...)
 	s.state.Sessions = append([]SessionSnap(nil), snaps...)
-	return s.saveStateLocked()
+	if err := s.saveStateLocked(); err != nil {
+		s.state.Sessions = prev
+		return err
+	}
+	return nil
 }
 
 // AddEvent appends to the capped history.
 func (s *Store) AddEvent(e Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state.Events = append(s.state.Events, e)
-	if len(s.state.Events) > maxEvents {
-		s.state.Events = append([]Event(nil), s.state.Events[len(s.state.Events)-maxEvents:]...)
+	prev := append([]Event(nil), s.state.Events...)
+	s.appendEventsLocked([]Event{e})
+	if err := s.saveStateLocked(); err != nil {
+		s.state.Events = prev
+		return err
 	}
-	return s.saveStateLocked()
+	return nil
 }
 
 // Events returns the history, newest last.
@@ -439,15 +597,11 @@ func (s *Store) QuietLifted() []string {
 func (s *Store) SetQuietLifted(esn string, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	kept := make([]string, 0, len(s.state.QuietLifted)+1)
-	for _, e := range s.state.QuietLifted {
-		if e != esn {
-			kept = append(kept, e)
-		}
+	prev := append([]string(nil), s.state.QuietLifted...)
+	s.state.QuietLifted = toggleRobotList(s.state.QuietLifted, esn, on)
+	if err := s.saveStateLocked(); err != nil {
+		s.state.QuietLifted = prev
+		return err
 	}
-	if on {
-		kept = append(kept, esn)
-	}
-	s.state.QuietLifted = kept
-	return s.saveStateLocked()
+	return nil
 }

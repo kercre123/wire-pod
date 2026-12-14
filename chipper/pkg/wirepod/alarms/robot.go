@@ -48,7 +48,7 @@ type Provider interface {
 	SetQuiet(esn string, on bool) error
 }
 
-// SuppressedError says a ring was deliberately not played (cryosleep, quiet mode).
+// SuppressedError says a ring was deliberately not played (quiet mode).
 type SuppressedError struct{ Reason string }
 
 func (e *SuppressedError) Error() string { return "suppressed: " + e.Reason }
@@ -56,6 +56,11 @@ func (e *SuppressedError) Error() string { return "suppressed: " + e.Reason }
 // ExpandMessage fills {time} {name} {day} {date} {snoozes} in a message template and makes the result
 // safe to speak: unknown tags vanish, control characters and markdown stars are dropped.
 func ExpandMessage(tmpl string, a Alarm, at time.Time, loc *time.Location, snoozes int) string {
+	return ExpandMessageForRobot(tmpl, a, at, loc, snoozes, "")
+}
+
+// ExpandMessageForRobot also expands {robot} to the target robot's spoken name or serial.
+func ExpandMessageForRobot(tmpl string, a Alarm, at time.Time, loc *time.Location, snoozes int, robotLabel string) string {
 	t := at.In(loc)
 	r := strings.NewReplacer(
 		"{time}", t.Format("3:04 PM"),
@@ -63,6 +68,7 @@ func ExpandMessage(tmpl string, a Alarm, at time.Time, loc *time.Location, snooz
 		"{day}", t.Weekday().String(),
 		"{date}", t.Format("January 2"),
 		"{snoozes}", fmt.Sprint(snoozes),
+		"{robot}", robotLabel,
 	)
 	out := r.Replace(tmpl)
 	for range maxTagStrips { // each pass removes one unknown tag; a message cannot hold more than this

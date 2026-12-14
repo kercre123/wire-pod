@@ -6,17 +6,23 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // the pod must not depend on a system zoneinfo to schedule correctly
 	"unicode"
 	"unicode/utf8"
 )
 
+const maxLocCache = 32
+
 var (
 	esnPattern  = regexp.MustCompile(`^[0-9a-f]{4,16}$`)
 	idPattern   = regexp.MustCompile(`^[a-z0-9_]{1,48}$`)
 	datePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	tonePattern = regexp.MustCompile(`^(custom:)?[a-z0-9_-]{1,40}$`)
+
+	locMu    sync.RWMutex
+	locCache = map[string]*time.Location{}
 )
 
 var weekOrder = []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
@@ -30,6 +36,25 @@ var dayAliases = map[string]string{
 var weekdayOf = map[string]time.Weekday{
 	"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
 	"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
+}
+
+func cachedLocation(name string) (*time.Location, error) {
+	locMu.RLock()
+	loc, ok := locCache[name]
+	locMu.RUnlock()
+	if ok {
+		return loc, nil
+	}
+	loaded, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	locMu.Lock()
+	if len(locCache) < maxLocCache {
+		locCache[name] = loaded
+	}
+	locMu.Unlock()
+	return loaded, nil
 }
 
 // NormalizeESN lower-cases a robot serial and strips the "vic:" device prefix. The empty string
@@ -74,14 +99,17 @@ func normalizeDays(in []string) ([]string, error) {
 }
 
 func parseHM(s string) (int, int, error) {
-	var h, m int
 	if len(s) != 5 || s[2] != ':' {
 		return 0, 0, fmt.Errorf("time %q must be HH:MM", s)
 	}
-	if _, err := fmt.Sscanf(s, "%02d:%02d", &h, &m); err != nil {
-		return 0, 0, fmt.Errorf("time %q must be HH:MM", s)
+	for _, i := range [4]int{0, 1, 3, 4} {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, 0, fmt.Errorf("time %q must be HH:MM", s)
+		}
 	}
-	if h < 0 || h > 23 || m < 0 || m > 59 {
+	h := int(s[0]-'0')*10 + int(s[1]-'0')
+	m := int(s[3]-'0')*10 + int(s[4]-'0')
+	if h > 23 || m > 59 {
 		return 0, 0, fmt.Errorf("time %q is out of range", s)
 	}
 	return h, m, nil
@@ -96,19 +124,11 @@ func normalizeRule(r Rule, idx int) (Rule, error) {
 	if r.Days, err = normalizeDays(r.Days); err != nil {
 		return r, fmt.Errorf("%s: %w", where, err)
 	}
-	r.Date = strings.TrimSpace(r.Date)
-	switch {
-	case r.Date != "" && len(r.Days) > 0:
-		return r, fmt.Errorf("%s: set days or a date, not both", where)
-	case r.Date == "" && len(r.Days) == 0:
-		return r, fmt.Errorf("%s: needs at least one day or a date", where)
-	case r.Date != "":
-		if !datePattern.MatchString(r.Date) {
-			return r, fmt.Errorf("%s: date %q must be YYYY-MM-DD", where, r.Date)
-		}
-		if _, err = time.Parse("2006-01-02", r.Date); err != nil {
-			return r, fmt.Errorf("%s: date %q is not a calendar date", where, r.Date)
-		}
+	if err = validateRuleDate(&r, where); err != nil {
+		return r, err
+	}
+	if r.Robots, err = normalizeRobots(r.Robots); err != nil {
+		return r, fmt.Errorf("%s: %w", where, err)
 	}
 	if r.Volume < 0 || r.Volume > 100 {
 		return r, fmt.Errorf("%s: volume must be 0-100", where)
@@ -123,6 +143,24 @@ func normalizeRule(r Rule, idx int) (Rule, error) {
 		return r, err
 	}
 	return r, nil
+}
+
+func validateRuleDate(r *Rule, where string) error {
+	r.Date = strings.TrimSpace(r.Date)
+	switch {
+	case r.Date != "" && len(r.Days) > 0:
+		return fmt.Errorf("%s: set days or a date, not both", where)
+	case r.Date == "" && len(r.Days) == 0:
+		return fmt.Errorf("%s: needs at least one day or a date", where)
+	case r.Date != "":
+		if !datePattern.MatchString(r.Date) {
+			return fmt.Errorf("%s: date %q must be YYYY-MM-DD", where, r.Date)
+		}
+		if _, err := time.Parse(dateLayout, r.Date); err != nil {
+			return fmt.Errorf("%s: date %q is not a calendar date", where, r.Date)
+		}
+	}
+	return nil
 }
 
 func normalizeRobots(in []string) ([]string, error) {
@@ -145,6 +183,60 @@ func normalizeRobots(in []string) ([]string, error) {
 	return out, nil
 }
 
+func normalizeRobotVolumes(in map[string]int) (map[string]int, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > maxRobotsPerAlarm {
+		return nil, fmt.Errorf("at most %d per-robot volume overrides", maxRobotsPerAlarm)
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		esn, err := NormalizeESN(k)
+		if err != nil {
+			return nil, err
+		}
+		if v == 0 {
+			continue
+		}
+		if v < 1 || v > 100 {
+			return nil, fmt.Errorf("robot %s volume must be 1-100", esn)
+		}
+		out[esn] = v
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func normalizeRobotNames(in map[string]string) (map[string]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > maxRobotsPerAlarm*2 {
+		return nil, fmt.Errorf("at most %d robot nicknames", maxRobotsPerAlarm*2)
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		esn, err := NormalizeESN(k)
+		if err != nil {
+			return nil, err
+		}
+		clean, err := cleanText(v, maxRobotNameRunes, "robot name")
+		if err != nil {
+			return nil, err
+		}
+		if clean != "" {
+			out[esn] = clean
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func normalizeSkipDates(in []string) ([]string, error) {
 	if len(in) > maxSkipDates {
 		return nil, fmt.Errorf("at most %d skip dates", maxSkipDates)
@@ -156,7 +248,7 @@ func normalizeSkipDates(in []string) ([]string, error) {
 		if !datePattern.MatchString(d) {
 			return nil, fmt.Errorf("skip date %q must be YYYY-MM-DD", d)
 		}
-		if _, err := time.Parse("2006-01-02", d); err != nil {
+		if _, err := time.Parse(dateLayout, d); err != nil {
 			return nil, fmt.Errorf("skip date %q is not a calendar date", d)
 		}
 		if !seen[d] {
@@ -208,36 +300,48 @@ func Normalize(in Alarm) (Alarm, error) {
 	if err = checkPolicies(&a); err != nil {
 		return a, err
 	}
-	if len(a.Rules) == 0 || len(a.Rules) > maxRulesPerAlarm {
-		return a, fmt.Errorf("an alarm needs 1-%d rules", maxRulesPerAlarm)
-	}
-	rules := make([]Rule, len(a.Rules))
-	for i, r := range a.Rules {
-		if rules[i], err = normalizeRule(r, i); err != nil {
-			return a, err
-		}
-	}
-	a.Rules = rules
-	if a.Robots, err = normalizeRobots(a.Robots); err != nil {
-		return a, err
-	}
-	if a.SkipDates, err = normalizeSkipDates(a.SkipDates); err != nil {
+	if err = normalizeAlarmCollections(&a); err != nil {
 		return a, err
 	}
 	a.Timezone = strings.TrimSpace(a.Timezone)
 	if a.Timezone != "" {
-		if _, err = time.LoadLocation(a.Timezone); err != nil {
+		if _, err = cachedLocation(a.Timezone); err != nil {
 			return a, fmt.Errorf("unknown timezone %q", a.Timezone)
 		}
 	}
 	return a, nil
 }
 
+func normalizeAlarmCollections(a *Alarm) error {
+	var err error
+	if len(a.Rules) == 0 || len(a.Rules) > maxRulesPerAlarm {
+		return fmt.Errorf("an alarm needs 1-%d rules", maxRulesPerAlarm)
+	}
+	rules := make([]Rule, len(a.Rules))
+	for i, r := range a.Rules {
+		if rules[i], err = normalizeRule(r, i); err != nil {
+			return err
+		}
+	}
+	a.Rules = rules
+	if a.Robots, err = normalizeRobots(a.Robots); err != nil {
+		return err
+	}
+	if a.RobotVolumes, err = normalizeRobotVolumes(a.RobotVolumes); err != nil {
+		return err
+	}
+	if a.SkipDates, err = normalizeSkipDates(a.SkipDates); err != nil {
+		return err
+	}
+	return nil
+}
+
 // NormalizeSettings validates pod-wide settings.
 func NormalizeSettings(s Settings) (Settings, error) {
+	var err error
 	s.Timezone = strings.TrimSpace(s.Timezone)
 	if s.Timezone != "" {
-		if _, err := time.LoadLocation(s.Timezone); err != nil {
+		if _, err = cachedLocation(s.Timezone); err != nil {
 			return s, fmt.Errorf("unknown timezone %q", s.Timezone)
 		}
 	}
@@ -246,6 +350,12 @@ func NormalizeSettings(s Settings) (Settings, error) {
 	}
 	if s.GraceSec < 0 || s.GraceSec > maxGraceSec {
 		return s, fmt.Errorf("grace must be 0-%d seconds", maxGraceSec)
+	}
+	if s.PausedRobots, err = normalizeRobots(s.PausedRobots); err != nil {
+		return s, err
+	}
+	if s.RobotNames, err = normalizeRobotNames(s.RobotNames); err != nil {
+		return s, err
 	}
 	return s, nil
 }

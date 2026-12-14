@@ -6,6 +6,7 @@
 package alarms
 
 import (
+	"slices"
 	"time"
 )
 
@@ -18,6 +19,7 @@ const (
 	maxSkipDates      = 64
 	maxNameRunes      = 64
 	maxLabelRunes     = 64
+	maxRobotNameRunes = 40
 	maxMessageRunes   = 240
 	maxIDRunes        = 48
 
@@ -45,6 +47,7 @@ type Rule struct {
 	Days    []string `json:"days,omitempty"` // mon..sun
 	Date    string   `json:"date,omitempty"` // YYYY-MM-DD, one-shot (Days must be empty)
 	Time    string   `json:"time"`           // HH:MM, 24 hour
+	Robots  []string `json:"robots,omitempty"`
 	Tone    string   `json:"tone,omitempty"` // overrides Alarm.Tone
 	Message string   `json:"message,omitempty"`
 	Volume  int      `json:"volume,omitempty"` // overrides Alarm.Volume (1..100)
@@ -67,30 +70,52 @@ type SnoozePolicy struct {
 
 // Alarm is one stored alarm.
 type Alarm struct {
-	ID            string       `json:"id"`
-	Name          string       `json:"name"`
-	Enabled       bool         `json:"enabled"`
-	Robots        []string     `json:"robots"`             // ESNs; empty = every enrolled robot
-	Timezone      string       `json:"timezone,omitempty"` // IANA; empty = settings default
-	Rules         []Rule       `json:"rules"`
-	Tone          string       `json:"tone"`
-	Message       string       `json:"message"`
-	Volume        int          `json:"volume"`
-	Ring          RingPolicy   `json:"ring"`
-	Snooze        SnoozePolicy `json:"snooze"`
-	OverrideQuiet bool         `json:"override_quiet"`        // ring even while the robot is in quiet mode
-	AutoDelete    bool         `json:"auto_delete,omitempty"` // a one-off made by voice: removed once it has rung
-	DisabledBy    string       `json:"disabled_by,omitempty"` // set by a voice "cancel all"; "turn on all" restores only these
-	SkipDates     []string     `json:"skip_dates,omitempty"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
+	ID                 string         `json:"id"`
+	Name               string         `json:"name"`
+	Enabled            bool           `json:"enabled"`
+	Robots             []string       `json:"robots"`                  // ESNs; empty = every enrolled robot
+	RobotVolumes       map[string]int `json:"robot_volumes,omitempty"` // optional per-robot volume override (1..100)
+	Timezone           string         `json:"timezone,omitempty"`      // IANA; empty = settings default
+	Rules              []Rule         `json:"rules"`
+	Tone               string         `json:"tone"`
+	Message            string         `json:"message"`
+	Volume             int            `json:"volume"`
+	Ring               RingPolicy     `json:"ring"`
+	Snooze             SnoozePolicy   `json:"snooze"`
+	OverrideQuiet      bool           `json:"override_quiet"`                // ring even while the robot is in quiet mode
+	IndependentDismiss bool           `json:"independent_dismiss,omitempty"` // dismiss/snooze only the speaking robot instead of all siblings
+	AutoDelete         bool           `json:"auto_delete,omitempty"`         // a one-off made by voice: removed once it has rung
+	DisabledBy         string         `json:"disabled_by,omitempty"`         // set by a voice "cancel all"; "turn on all" restores only these
+	SkipDates          []string       `json:"skip_dates,omitempty"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+}
+
+// TargetsRobot reports whether the alarm (or any of its per-rule overrides) targets esn.
+func (a Alarm) TargetsRobot(esn string) bool {
+	if len(a.Robots) == 0 || slices.Contains(a.Robots, esn) {
+		return true
+	}
+	for _, r := range a.Rules {
+		if len(r.Robots) > 0 && slices.Contains(r.Robots, esn) {
+			return true
+		}
+	}
+	return false
 }
 
 // Settings are the pod-wide alarm settings.
 type Settings struct {
-	Timezone string `json:"timezone"`  // default IANA zone; empty = the pod's local zone
-	GraceSec int    `json:"grace_sec"` // how late a missed alarm may still ring after downtime
-	Paused   bool   `json:"paused"`    // master switch: nothing rings while true
+	Timezone     string            `json:"timezone"`                // default IANA zone; empty = the pod's local zone
+	GraceSec     int               `json:"grace_sec"`               // how late a missed alarm may still ring after downtime
+	Paused       bool              `json:"paused"`                  // master switch: nothing rings while true
+	PausedRobots []string          `json:"paused_robots,omitempty"` // per-robot pause ESNs
+	RobotNames   map[string]string `json:"robot_names,omitempty"`   // optional user-assigned nicknames by ESN
+}
+
+// IsRobotPaused reports whether alarms are paused individually for esn.
+func (s Settings) IsRobotPaused(esn string) bool {
+	return slices.Contains(s.PausedRobots, esn)
 }
 
 // Event is one line of the persisted alarm history.

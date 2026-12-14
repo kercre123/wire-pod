@@ -168,10 +168,18 @@ func genSunrise() []int16 {
 	return concat(out, silence(0.3))
 }
 
+type customTone struct {
+	slug string
+	pcm  []byte
+	sec  float64
+}
+
 // ToneLibrary is the builtin set plus the custom tones stored under dir/alarm-tones.
 type ToneLibrary struct {
-	dir string
-	mu  sync.Mutex
+	dir          string
+	mu           sync.Mutex
+	customLoaded bool
+	custom       map[string]customTone
 }
 
 // NewToneLibrary opens (and creates) the custom tone directory.
@@ -180,7 +188,7 @@ func NewToneLibrary(dataDir string) (*ToneLibrary, error) {
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		return nil, err
 	}
-	return &ToneLibrary{dir: d}, nil
+	return &ToneLibrary{dir: d, custom: map[string]customTone{}}, nil
 }
 
 var toneSlug = regexp.MustCompile(`[^a-z0-9]+`)
@@ -201,6 +209,33 @@ func (l *ToneLibrary) customPath(id string) (string, error) {
 	return filepath.Join(l.dir, slug+".pcm"), nil
 }
 
+func (l *ToneLibrary) ensureLoadedLocked() {
+	if l.customLoaded {
+		return
+	}
+	l.customLoaded = true
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".pcm") {
+			continue
+		}
+		slug := strings.TrimSuffix(name, ".pcm")
+		id := toneCustomPrefix + slug
+		if !tonePattern.MatchString(id) {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(l.dir, name))
+		if rerr != nil || len(data) > maxToneBytes || len(data)%2 != 0 {
+			continue
+		}
+		l.custom[id] = customTone{slug: slug, pcm: data, sec: toneSeconds(data)}
+	}
+}
+
 // PCM returns the tone as 16 kHz mono signed 16-bit little-endian samples.
 func (l *ToneLibrary) PCM(id string) ([]byte, error) {
 	if id == "" {
@@ -212,18 +247,17 @@ func (l *ToneLibrary) PCM(id string) ([]byte, error) {
 	if !strings.HasPrefix(id, toneCustomPrefix) || l == nil {
 		return nil, fmt.Errorf("unknown tone %q", id)
 	}
-	p, err := l.customPath(id)
-	if err != nil {
+	if _, err := l.customPath(id); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
-	if err != nil {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureLoadedLocked()
+	ct, ok := l.custom[id]
+	if !ok {
 		return nil, fmt.Errorf("unknown tone %q", id)
 	}
-	if len(data) > maxToneBytes || len(data)%2 != 0 {
-		return nil, fmt.Errorf("tone %q is damaged", id)
-	}
-	return data, nil
+	return ct.pcm, nil
 }
 
 // Exists reports whether id names a usable tone.
@@ -244,26 +278,13 @@ func (l *ToneLibrary) List() []ToneInfo {
 	if l == nil {
 		return out
 	}
-	entries, err := os.ReadDir(l.dir)
-	if err != nil {
-		return out
+	l.mu.Lock()
+	l.ensureLoadedLocked()
+	custom := make([]ToneInfo, 0, len(l.custom))
+	for id, ct := range l.custom {
+		custom = append(custom, ToneInfo{ID: id, Name: ct.slug, Seconds: ct.sec})
 	}
-	var custom []ToneInfo
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".pcm") {
-			continue
-		}
-		slug := strings.TrimSuffix(name, ".pcm")
-		if !tonePattern.MatchString(toneCustomPrefix + slug) {
-			continue
-		}
-		info := ToneInfo{ID: toneCustomPrefix + slug, Name: slug}
-		if st, serr := e.Info(); serr == nil {
-			info.Seconds = float64(st.Size()/2) / ToneRate
-		}
-		custom = append(custom, info)
-	}
+	l.mu.Unlock()
 	sort.Slice(custom, func(i, j int) bool { return custom[i].Name < custom[j].Name })
 	return append(out, custom...)
 }
@@ -288,31 +309,26 @@ func (l *ToneLibrary) AddWAV(name string, wav []byte) (string, error) {
 	if len(samples) > ToneRate*maxToneSeconds {
 		return "", fmt.Errorf("tone is longer than %d seconds", maxToneSeconds)
 	}
+	return l.storeCustom(slug, pcmBytes(samples))
+}
+
+func (l *ToneLibrary) storeCustom(slug string, pcm []byte) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.ensureLoadedLocked()
 	id := toneCustomPrefix + slug
 	path, err := l.customPath(id)
 	if err != nil {
 		return "", err
 	}
-	if _, serr := os.Stat(path); serr != nil && l.countCustomLocked() >= maxCustomTones {
+	if _, exists := l.custom[id]; !exists && len(l.custom) >= maxCustomTones {
 		return "", fmt.Errorf("at most %d custom tones", maxCustomTones)
 	}
-	if err = atomicWrite(path, pcmBytes(samples), 0o600); err != nil {
+	if err = atomicWrite(path, pcm, 0o600); err != nil {
 		return "", err
 	}
+	l.custom[id] = customTone{slug: slug, pcm: pcm, sec: toneSeconds(pcm)}
 	return id, nil
-}
-
-func (l *ToneLibrary) countCustomLocked() int {
-	n := 0
-	entries, _ := os.ReadDir(l.dir)
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".pcm") {
-			n++
-		}
-	}
-	return n
 }
 
 // Delete removes a custom tone. Builtin tones cannot be removed.
@@ -323,11 +339,14 @@ func (l *ToneLibrary) Delete(id string) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.ensureLoadedLocked()
 	if err = os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			delete(l.custom, id)
 			return ErrNotFound
 		}
 		return err
 	}
+	delete(l.custom, id)
 	return nil
 }
