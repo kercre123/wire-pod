@@ -10,7 +10,6 @@ import (
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 	"unicode"
 
@@ -375,34 +374,28 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 }
 
 func weatherParser(speechText string, botLocation string, botUnits string) (string, string, string, string, string, string) {
-	var hoursFromNow int
-	speechLocation := weatherLocation(speechText, lcztn.GetText(lcztn.STR_WEATHER_IN), []string{
+	timePhrases := []string{
 		lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW),
 		lcztn.GetText(lcztn.STR_WEATHER_TOMORROW),
 		lcztn.GetText(lcztn.STR_WEATHER_TONIGHT),
 		lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON),
-	})
+	}
+	if lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON) == "afternoon" {
+		timePhrases = append([]string{"in the afternoon", "this afternoon", "tomorrow afternoon", "today"}, timePhrases...)
+	}
+	speechLocation := weatherLocation(speechText, lcztn.GetText(lcztn.STR_WEATHER_IN), timePhrases)
 	if speechLocation != "" {
 		logger.Println("Location parsed from speech: " + "`" + speechLocation + "`")
 	} else {
 		logger.Println("No location parsed from speech")
 	}
-	hoursFromNow = 0
-	hours, _, _ := time.Now().Clock()
-	if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON)) {
-		if hours < 14 {
-			hoursFromNow = 14 - hours
-		}
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_TONIGHT)) {
-		if hours < 20 {
-			hoursFromNow = 20 - hours
-		}
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW)) {
-		hoursFromNow = 24 - hours + 24 + 9
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_FORECAST)) ||
-		strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_TOMORROW)) {
-		hoursFromNow = 24 - hours + 9
-	}
+	hoursFromNow := weatherForecastHours(speechText, []string{
+		lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON),
+		lcztn.GetText(lcztn.STR_WEATHER_TONIGHT),
+		lcztn.GetText(lcztn.STR_WEATHER_FORECAST),
+	}, time.Now())
 	logger.Println("Looking for forecast " + strconv.Itoa(hoursFromNow) + " hours from now...")
 
 	apiLocation := botLocation
