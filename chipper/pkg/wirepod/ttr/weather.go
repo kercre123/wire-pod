@@ -10,7 +10,6 @@ import (
 	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 	"unicode"
 
@@ -375,56 +374,33 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 }
 
 func weatherParser(speechText string, botLocation string, botUnits string) (string, string, string, string, string, string) {
-	var specificLocation bool
-	var apiLocation string
-	var speechLocation string
-	var hoursFromNow int
-	if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_IN)) {
-		splitPhrase := strings.SplitAfter(removeEndPunctuation(speechText), lcztn.GetText(lcztn.STR_WEATHER_IN))
-		speechLocation = strings.TrimSpace(splitPhrase[1])
-		if os.Getenv("STT_SERVICE") != "whisper.cpp" {
-			if len(splitPhrase) == 3 {
-				speechLocation = speechLocation + " " + strings.TrimSpace(splitPhrase[2])
-			} else if len(splitPhrase) == 4 {
-				speechLocation = speechLocation + " " + strings.TrimSpace(splitPhrase[2]) + " " + strings.TrimSpace(splitPhrase[3])
-			} else if len(splitPhrase) > 4 {
-				speechLocation = speechLocation + " " + strings.TrimSpace(splitPhrase[2]) + " " + strings.TrimSpace(splitPhrase[3])
-			}
-			splitLocation := strings.Split(speechLocation, " ")
-			if len(splitLocation) == 2 {
-				speechLocation = splitLocation[0] + ", " + splitLocation[1]
-			} else if len(splitLocation) == 3 {
-				speechLocation = splitLocation[0] + " " + splitLocation[1] + ", " + splitLocation[2]
-			}
-		}
+	timePhrases := []string{
+		lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_TONIGHT),
+		lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON),
+	}
+	if lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON) == "afternoon" {
+		timePhrases = append([]string{"in the afternoon", "this afternoon", "tomorrow afternoon", "today"}, timePhrases...)
+	}
+	speechLocation := weatherLocation(speechText, lcztn.GetText(lcztn.STR_WEATHER_IN), timePhrases)
+	if speechLocation != "" {
 		logger.Println("Location parsed from speech: " + "`" + speechLocation + "`")
-		specificLocation = true
 	} else {
 		logger.Println("No location parsed from speech")
-		specificLocation = false
 	}
-	hoursFromNow = 0
-	hours, _, _ := time.Now().Clock()
-	if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON)) {
-		if hours < 14 {
-			hoursFromNow = 14 - hours
-		}
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_TONIGHT)) {
-		if hours < 20 {
-			hoursFromNow = 20 - hours
-		}
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW)) {
-		hoursFromNow = 24 - hours + 24 + 9
-	} else if strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_FORECAST)) ||
-		strings.Contains(speechText, lcztn.GetText(lcztn.STR_WEATHER_TOMORROW)) {
-		hoursFromNow = 24 - hours + 9
-	}
+	hoursFromNow := weatherForecastHours(speechText, []string{
+		lcztn.GetText(lcztn.STR_WEATHER_THE_DAY_AFTER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_TOMORROW),
+		lcztn.GetText(lcztn.STR_WEATHER_THIS_AFTERNOON),
+		lcztn.GetText(lcztn.STR_WEATHER_TONIGHT),
+		lcztn.GetText(lcztn.STR_WEATHER_FORECAST),
+	}, time.Now())
 	logger.Println("Looking for forecast " + strconv.Itoa(hoursFromNow) + " hours from now...")
 
-	if specificLocation {
+	apiLocation := botLocation
+	if speechLocation != "" {
 		apiLocation = speechLocation
-	} else {
-		apiLocation = botLocation
 	}
 	// call to weather API
 	condition, is_forecast, local_datetime, speakable_location_string, temperature, temperature_unit := getWeather(apiLocation, botUnits, hoursFromNow)
