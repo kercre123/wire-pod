@@ -49,6 +49,9 @@ showImage(filePath string, durationMs int)
 postHTTPRequest(url, contentType, body string, timeout int) (resp string)
 getHTTPRequest(url, timeout int) (resp string)
 
+// takes a photo and asks a vision model about it (blocks a few seconds); see vision.go
+describeCamera(question string) (description string)
+
 
 */
 
@@ -227,6 +230,7 @@ func MakeLuaState(esn string, validating bool) (*lua.LState, error) {
 	L.SetGlobal("showImage", L.NewFunction(showImageOnScreen))
 	L.SetGlobal("postHTTPRequest", L.NewFunction(postHTTPRequest))
 	L.SetGlobal("getHTTPRequest", L.NewFunction(getHTTPRequest))
+	L.SetGlobal("describeCamera", L.NewFunction(describeCamera))
 	SetBControlFunctions(L)
 	ud := L.NewUserData()
 	if !validating {
