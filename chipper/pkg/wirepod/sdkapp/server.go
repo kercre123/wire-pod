@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
@@ -23,6 +24,11 @@ import (
 )
 
 var serverFiles string = "./webroot/sdkapp"
+
+// The robot's gateway matches photo answers to requests by message type only, so two photo or
+// thumbnail requests in flight at once both get whichever answer comes first (the photos page
+// showed the same thumbnail twice). Ask one at a time.
+var photoMu sync.Mutex
 
 func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api-sdk/get_sdk_info" {
@@ -475,12 +481,14 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
+		photoMu.Lock()
 		resp, err := robot.Conn.Photo(
 			ctx,
 			&vectorpb.PhotoRequest{
 				PhotoId: uint32(id),
 			},
 		)
+		photoMu.Unlock()
 		if err != nil {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
@@ -493,12 +501,14 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
+		photoMu.Lock()
 		resp, err := robot.Conn.Thumbnail(
 			ctx,
 			&vectorpb.ThumbnailRequest{
 				PhotoId: uint32(id),
 			},
 		)
+		photoMu.Unlock()
 		if err != nil {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
@@ -511,12 +521,14 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "error: "+err.Error())
 			return
 		}
+		photoMu.Lock()
 		_, err = robot.Conn.DeletePhoto(
 			ctx,
 			&vectorpb.DeletePhotoRequest{
 				PhotoId: uint32(id),
 			},
 		)
+		photoMu.Unlock()
 		if err != nil {
 			fmt.Fprint(w, "error: "+err.Error())
 			return

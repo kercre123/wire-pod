@@ -223,7 +223,7 @@ function getPhotos() {
     }
     imageIds = JSON.parse(xhr.response);
     for (var i = 0; i < imageIds.length; i++) {
-      imgId = imageIds[i];
+      const imgId = imageIds[i]; // const: each Delete button keeps its own photo
       var thumb = document.createElement("div");
       var thumbLink = document.createElement("a");
       var thumbPic = document.createElement("img");
