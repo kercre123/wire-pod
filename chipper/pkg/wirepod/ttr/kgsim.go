@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -184,12 +185,15 @@ func findSentenceEnd(text string) (int, string) {
 }
 
 func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bool) (string, error) {
-	start := make(chan bool)
-	stop := make(chan bool)
+	// A provider failure can signal stop before playback receives the grant.
+	start := make(chan bool, 1)
+	stop := make(chan bool, 1)
 	stopStop := make(chan bool)
-	kgReadyToAnswer := make(chan bool)
-	kgStopLooping := false
-	ctx := context.Background()
+	defer close(stopStop)
+	kgReadyToAnswer := make(chan struct{})
+	var kgStopLooping atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	robot, err := botconn.Get(esn)
 	if err != nil {
 		return err.Error(), err
@@ -201,9 +205,12 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	if isKG {
 		BControl(robot, ctx, start, stop)
 		go func() {
+			defer close(kgReadyToAnswer)
 			for {
-				if kgStopLooping {
-					kgReadyToAnswer <- true
+				if ctx.Err() != nil {
+					return
+				}
+				if kgStopLooping.Load() {
 					break
 				}
 				robot.Conn.PlayAnimation(ctx, &vectorpb.PlayAnimationRequest{
@@ -259,10 +266,8 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			}
 		} else {
 			if isKG {
-				kgStopLooping = true
-				for range kgReadyToAnswer {
-					break
-				}
+				kgStopLooping.Store(true)
+				<-kgReadyToAnswer
 				stop <- true
 				time.Sleep(time.Second / 3)
 				KGSim(esn, "There was an error getting data from the L. L. M.")
@@ -276,6 +281,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	})
 	fmt.Println("LLM stream response: ")
 	go func() {
+		defer stream.Close()
 		defer close(speakReady)
 		sentIntent := false
 		pushSentence := func(sentence string) {
@@ -305,10 +311,8 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					logger.Println("LLM returned no response")
 					successIntent <- false
 					if isKG {
-						kgStopLooping = true
-						for range kgReadyToAnswer {
-							break
-						}
+						kgStopLooping.Store(true)
+						<-kgReadyToAnswer
 						stop <- true
 						time.Sleep(time.Second / 3)
 						KGSim(esn, "There was an error getting data from the L. L. M.")
@@ -363,9 +367,9 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	if !isKG {
 		BControl(robot, ctx, start, stop)
 	}
-	interrupted := false
+	var interrupted atomic.Bool
 	go func() {
-		interrupted = InterruptKGSimWhenTouchedOrWaked(robot, stop, stopStop)
+		interrupted.Store(InterruptKGSimWhenTouchedOrWaked(robot, stop, stopStop))
 	}()
 	var TTSLoopAnimation string
 	var TTSGetinAnimation string
@@ -381,10 +385,8 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	TTSLoopStopped := make(chan bool)
 	for range start {
 		if isKG {
-			kgStopLooping = true
-			for range kgReadyToAnswer {
-				break
-			}
+			kgStopLooping.Store(true)
+			<-kgReadyToAnswer
 		} else {
 			time.Sleep(time.Millisecond * 300)
 		}
@@ -431,7 +433,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					break
 				}
 			}
-			if interrupted {
+			if interrupted.Load() {
 				break
 			}
 			logger.Println(respSlice[numInResp])
@@ -462,8 +464,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		// 	)
 		// 	time.Sleep(time.Millisecond * 3300)
 		// }
-		if !interrupted {
-			stopStop <- true
+		if !interrupted.Load() {
 			stop <- true
 		}
 	}
@@ -476,57 +477,10 @@ func KGSim(esn string, textToSay string) error {
 	if err != nil {
 		return err
 	}
-	controlRequest := &vectorpb.BehaviorControlRequest{
-		RequestType: &vectorpb.BehaviorControlRequest_ControlRequest{
-			ControlRequest: &vectorpb.ControlRequest{
-				Priority: vectorpb.ControlRequest_OVERRIDE_BEHAVIORS,
-			},
-		},
-	}
 	go func() {
 		start := make(chan bool)
 		stop := make(chan bool)
-
-		go func() {
-			// * begin - modified from official vector-go-sdk
-			r, err := robot.Conn.BehaviorControl(
-				ctx,
-			)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-
-			if err := r.Send(controlRequest); err != nil {
-				log.Println(err)
-				return
-			}
-
-			for {
-				ctrlresp, err := r.Recv()
-				if err != nil {
-					log.Println(err)
-					return
-				}
-				if ctrlresp.GetControlGrantedResponse() != nil {
-					start <- true
-					break
-				}
-			}
-
-			<-stop
-			logger.Println("KGSim: releasing behavior control (interrupt)")
-			if err := r.Send(
-				&vectorpb.BehaviorControlRequest{
-					RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
-						ControlRelease: &vectorpb.ControlRelease{},
-					},
-				},
-			); err != nil {
-				log.Println(err)
-			}
-			// * end - modified from official vector-go-sdk
-		}()
+		BControl(robot, ctx, start, stop)
 
 		var stopTTSLoop bool
 		var TTSLoopStopped bool
@@ -570,7 +524,6 @@ func KGSim(esn string, textToSay string) error {
 				)
 				if err != nil {
 					logger.Println("KG SayText error: " + err.Error())
-					stop <- true
 					break
 				}
 			}
