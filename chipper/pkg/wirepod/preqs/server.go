@@ -50,10 +50,6 @@ func New(InitFunc func() error, SttHandler interface{}, voiceProcessor string) (
 	vars.IntentList, _ = vars.LoadIntents()
 	logger.Println("Initiating " + voiceProcessor + " voice processor with language " + sttLanguage)
 	vars.SttInitFunc = InitFunc
-	err := InitFunc()
-	if err != nil {
-		return nil, err
-	}
 
 	// SttHandler can either be `func(sr.SpeechRequest) (string, error)` or `func (sr.SpeechRequest) (string, map[string]string, error)`
 	// second one exists to accomodate Rhino
@@ -74,5 +70,5 @@ func New(InitFunc func() error, SttHandler interface{}, voiceProcessor string) (
 	// Load plugins
 	ttr.LoadPlugins()
 
-	return &Server{}, err
+	return &Server{}, InitFunc()
 }

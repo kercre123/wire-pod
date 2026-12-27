@@ -349,11 +349,6 @@ func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, resp.IPv4)
 	case "/api-ble/start_ota":
 		otaUrl := strings.TrimSpace(r.FormValue("url"))
-		if otaUrl == "local" {
-			logger.Println("Starting proxy download from archive.org")
-			otaUrl = "http://" + vars.GetOutboundIP().String() + ":" + vars.WebPort + "/api/get_ota/vicos-2.0.1.6076ep.ota"
-			logger.Println("(" + otaUrl + ")")
-		}
 		if strings.Contains(otaUrl, "https://") {
 			fmt.Fprint(w, "error: ota URL must be http")
 			return

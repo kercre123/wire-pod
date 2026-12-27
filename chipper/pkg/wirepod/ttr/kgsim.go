@@ -15,6 +15,7 @@ import (
 	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/fforchino/vector-go-sdk/pkg/vector"
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/botconn"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
@@ -183,189 +184,188 @@ func findSentenceEnd(text string) (int, string) {
 	return -1, ""
 }
 
+func newLLMClient(defaultTogetherModel string) (*openai.Client, error) {
+	knowledge := vars.Config().Knowledge
+	conf := openai.DefaultConfig(knowledge.Key)
+	switch knowledge.Provider {
+	case "together":
+		if knowledge.Model == "" {
+			vars.UpdateConfig(func(c *vars.APIConfig) {
+				c.Knowledge.Model = defaultTogetherModel
+			})
+			vars.WriteConfigToDisk()
+		}
+		conf.BaseURL = "https://api.together.xyz/v1"
+	case "custom":
+		conf.BaseURL = knowledge.Endpoint
+	case "openai":
+	default:
+		return nil, errors.New("provider can't be used for LLM requests: " + knowledge.Provider)
+	}
+	return openai.NewClientWithConfig(conf), nil
+}
+
+func streamSentences(ctx context.Context, stream *openai.ChatCompletionStream, sentences chan<- string, esn string, userMsg openai.ChatCompletionMessage) {
+	defer close(sentences)
+	defer stream.Close()
+	var fullRespText string
+	var fullRespSlice []string
+	pushSentence := func(sentence string) {
+		fullRespSlice = append(fullRespSlice, sentence)
+		select {
+		case sentences <- sentence:
+		case <-ctx.Done():
+		}
+	}
+	for {
+		response, err := stream.Recv()
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				logger.Println("Stream error: " + err.Error())
+			}
+			break
+		}
+		if len(response.Choices) == 0 {
+			continue
+		}
+		fullRespText = fullRespText + removeSpecialCharacters(response.Choices[0].Delta.Content)
+		for {
+			idx, sep := findSentenceEnd(fullRespText)
+			if idx == -1 {
+				break
+			}
+			sentence := strings.TrimSpace(fullRespText[:idx+len(sep)])
+			fullRespText = fullRespText[idx+len(sep):]
+			pushSentence(sentence)
+		}
+	}
+	if strings.TrimSpace(fullRespText) != "" {
+		logger.Println("LLM debug: there is content after the last punctuation mark")
+		pushSentence(strings.TrimSpace(fullRespText))
+	}
+	if len(fullRespSlice) == 0 {
+		logger.Println("LLM returned no response")
+		return
+	}
+	newStr := strings.Join(fullRespSlice, " ")
+	if vars.Config().Knowledge.SaveChat {
+		Remember(userMsg,
+			openai.ChatCompletionMessage{
+				Role:    openai.ChatMessageRoleAssistant,
+				Content: newStr,
+			},
+			esn)
+	}
+	logger.LogUI("LLM response for " + esn + ": " + newStr)
+	logger.Println("LLM stream finished")
+}
+
+func loopAnimation(ctx context.Context, robot *vector.Vector, animation string, delay time.Duration) func() {
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for loopCtx.Err() == nil {
+			_, err := robot.Conn.PlayAnimation(
+				ctx,
+				&vectorpb.PlayAnimationRequest{
+					Animation: &vectorpb.Animation{
+						Name: animation,
+					},
+					Loops: 1,
+				},
+			)
+			wait := delay
+			if err != nil && wait == 0 {
+				wait = time.Second / 10
+			}
+			time.Sleep(wait)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bool) (string, error) {
 	start := make(chan bool)
-	stop := make(chan bool)
-	stopStop := make(chan bool)
-	kgReadyToAnswer := make(chan bool)
-	kgStopLooping := false
-	ctx := context.Background()
+	stop := make(chan bool, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	robot, err := botconn.Get(esn)
 	if err != nil {
 		return err.Error(), err
 	}
-	_, err = robot.Conn.BatteryState(context.Background(), &vectorpb.BatteryStateRequest{})
+	_, err = robot.Conn.BatteryState(ctx, &vectorpb.BatteryStateRequest{})
 	if err != nil {
 		return "", err
 	}
+	stopSearching := func() {}
 	if isKG {
 		BControl(robot, ctx, start, stop)
-		go func() {
-			for {
-				if kgStopLooping {
-					kgReadyToAnswer <- true
-					break
-				}
-				robot.Conn.PlayAnimation(ctx, &vectorpb.PlayAnimationRequest{
-					Animation: &vectorpb.Animation{
-						Name: "anim_knowledgegraph_searching_01",
-					},
-					Loops: 1,
-				})
-				time.Sleep(time.Second / 3)
-			}
-		}()
+		stopSearching = loopAnimation(ctx, robot, "anim_knowledgegraph_searching_01", time.Second/3)
 	}
-	var fullRespText string
-	var fullRespSlice []string
-	var isDone bool
-	var c *openai.Client
-	switch vars.Config().Knowledge.Provider {
-	case "together":
-		if vars.Config().Knowledge.Model == "" {
-			vars.UpdateConfig(func(c *vars.APIConfig) {
-				c.Knowledge.Model = "meta-llama/Llama-3-70b-chat-hf"
-			})
-			vars.WriteConfigToDisk()
+	fail := func(err error) (string, error) {
+		if isKG {
+			stopSearching()
+			signalStop(stop)
+			time.Sleep(time.Second / 3)
+			KGSim(esn, "There was an error getting data from the L. L. M.")
 		}
-		conf := openai.DefaultConfig(vars.Config().Knowledge.Key)
-		conf.BaseURL = "https://api.together.xyz/v1"
-		c = openai.NewClientWithConfig(conf)
-	case "custom":
-		conf := openai.DefaultConfig(vars.Config().Knowledge.Key)
-		conf.BaseURL = vars.Config().Knowledge.Endpoint
-		c = openai.NewClientWithConfig(conf)
-	case "openai":
-		c = openai.NewClient(vars.Config().Knowledge.Key)
+		return "", err
 	}
-	speakReady := make(chan string)
-	successIntent := make(chan bool)
+	c, err := newLLMClient("meta-llama/Llama-3-70b-chat-hf")
+	if err != nil {
+		return fail(err)
+	}
 
 	aireq := CreateAIReq(transcribedText, esn, false, isKG)
 
 	stream, err := c.CreateChatCompletionStream(ctx, aireq)
 	if err != nil {
 		log.Printf("Error creating chat completion stream: %v", err)
-		if strings.Contains(err.Error(), "does not exist") && vars.Config().Knowledge.Provider == "openai" {
-			logger.Println("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-			logger.LogUI("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-			aireq := CreateAIReq(transcribedText, esn, true, isKG)
-			logger.Println("Falling back to " + aireq.Model)
-			logger.LogUI("Falling back to " + aireq.Model)
-			stream, err = c.CreateChatCompletionStream(ctx, aireq)
-			if err != nil {
-				logger.Println("OpenAI still not returning a response even after falling back. Erroring.")
-				return "", err
-			}
-		} else {
-			if isKG {
-				kgStopLooping = true
-				for range kgReadyToAnswer {
-					break
-				}
-				stop <- true
-				time.Sleep(time.Second / 3)
-				KGSim(esn, "There was an error getting data from the L. L. M.")
-			}
-			return "", err
+		if !strings.Contains(err.Error(), "does not exist") || vars.Config().Knowledge.Provider != "openai" {
+			return fail(err)
+		}
+		logger.Println("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
+		logger.LogUI("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
+		aireq = CreateAIReq(transcribedText, esn, true, isKG)
+		logger.Println("Falling back to " + aireq.Model)
+		logger.LogUI("Falling back to " + aireq.Model)
+		stream, err = c.CreateChatCompletionStream(ctx, aireq)
+		if err != nil {
+			logger.Println("OpenAI still not returning a response even after falling back. Erroring.")
+			return fail(err)
 		}
 	}
-	nChat := aireq.Messages
-	nChat = append(nChat, openai.ChatCompletionMessage{
+	nChat := append(aireq.Messages, openai.ChatCompletionMessage{
 		Role: openai.ChatMessageRoleAssistant,
 	})
 	fmt.Println("LLM stream response: ")
-	go func() {
-		defer close(speakReady)
-		sentIntent := false
-		pushSentence := func(sentence string) {
-			fullRespSlice = append(fullRespSlice, sentence)
-			if !sentIntent {
-				sentIntent = true
-				successIntent <- true
-			}
-			select {
-			case speakReady <- sentence:
-			default:
-			}
-		}
-		for {
-			response, err := stream.Recv()
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					logger.Println("Stream error: " + err.Error())
-				}
-				if strings.TrimSpace(fullRespText) != "" {
-					logger.Println("LLM debug: there is content after the last punctuation mark")
-					pushSentence(strings.TrimSpace(fullRespText))
-					fullRespText = ""
-				}
-				// prevents a crash
-				if len(fullRespSlice) == 0 {
-					logger.Println("LLM returned no response")
-					successIntent <- false
-					if isKG {
-						kgStopLooping = true
-						for range kgReadyToAnswer {
-							break
-						}
-						stop <- true
-						time.Sleep(time.Second / 3)
-						KGSim(esn, "There was an error getting data from the L. L. M.")
-					}
-					return
-				}
-				newStr := strings.Join(fullRespSlice, " ")
-				isDone = true
-				if vars.Config().Knowledge.SaveChat {
-					Remember(openai.ChatCompletionMessage{
-						Role:    openai.ChatMessageRoleUser,
-						Content: transcribedText,
-					},
-						openai.ChatCompletionMessage{
-							Role:    openai.ChatMessageRoleAssistant,
-							Content: newStr,
-						},
-						esn)
-				}
-				logger.LogUI("LLM response for " + esn + ": " + newStr)
-				logger.Println("LLM stream finished")
-				return
-			}
-
-			if len(response.Choices) == 0 {
-				continue
-			}
-
-			fullRespText = fullRespText + removeSpecialCharacters(response.Choices[0].Delta.Content)
-			for {
-				idx, sep := findSentenceEnd(fullRespText)
-				if idx == -1 {
-					break
-				}
-				sentence := strings.TrimSpace(fullRespText[:idx+len(sep)])
-				fullRespText = fullRespText[idx+len(sep):]
-				pushSentence(sentence)
-			}
-		}
-	}()
-	for is := range successIntent {
-		if is {
-			if !isKG {
-				IntentPass(req, "intent_greeting_hello", transcribedText, map[string]string{}, false)
-			}
-			break
-		} else {
-			return "", errors.New("llm returned no response")
-		}
+	sentences := make(chan string, 256)
+	go streamSentences(ctx, stream, sentences, esn, openai.ChatCompletionMessage{
+		Role:    openai.ChatMessageRoleUser,
+		Content: transcribedText,
+	})
+	sentence, ok := <-sentences
+	if !ok {
+		return fail(errors.New("llm returned no response"))
+	}
+	if !isKG {
+		IntentPass(req, "intent_greeting_hello", transcribedText, map[string]string{}, false)
 	}
 	time.Sleep(time.Millisecond * 200)
 	if !isKG {
 		BControl(robot, ctx, start, stop)
 	}
-	interrupted := false
+	speakCtx, stopSpeaking := context.WithCancel(ctx)
+	defer stopSpeaking()
 	go func() {
-		interrupted = InterruptKGSimWhenTouchedOrWaked(robot, stop, stopStop)
+		if InterruptKGSimWhenTouchedOrWaked(speakCtx, robot) {
+			signalStop(stop)
+			stopSpeaking()
+		}
 	}()
 	var TTSLoopAnimation string
 	var TTSGetinAnimation string
@@ -377,14 +377,9 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		TTSGetinAnimation = "anim_getin_tts_01"
 	}
 
-	var stopTTSLoop bool
-	TTSLoopStopped := make(chan bool)
 	for range start {
 		if isKG {
-			kgStopLooping = true
-			for range kgReadyToAnswer {
-				break
-			}
+			stopSearching()
 		} else {
 			time.Sleep(time.Millisecond * 300)
 		}
@@ -397,139 +392,42 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 				Loops: 1,
 			},
 		)
+		stopTTSLoop := func() {}
 		if !vars.Config().Knowledge.CommandsEnable {
-			go func() {
-				for {
-					if stopTTSLoop {
-						TTSLoopStopped <- true
-						break
-					}
-					robot.Conn.PlayAnimation(
-						ctx,
-						&vectorpb.PlayAnimationRequest{
-							Animation: &vectorpb.Animation{
-								Name: TTSLoopAnimation,
-							},
-							Loops: 1,
-						},
-					)
-				}
-			}()
+			stopTTSLoop = loopAnimation(ctx, robot, TTSLoopAnimation, 0)
 		}
-		var disconnect bool
-		numInResp := 0
-		for {
-			respSlice := fullRespSlice
-			if len(respSlice)-1 < numInResp {
-				if !isDone {
-					logger.Println("Waiting for more content from LLM...")
-					for range speakReady {
-						respSlice = fullRespSlice
-						break
-					}
-				} else {
-					break
-				}
-			}
-			if interrupted {
+		var spoken []string
+		for ok && speakCtx.Err() == nil {
+			logger.Println(sentence)
+			spoken = append(spoken, sentence)
+			nChat[len(nChat)-1].Content = strings.Join(spoken, " ")
+			if PerformActions(speakCtx, nChat, GetActionsFromString(sentence), robot) {
 				break
 			}
-			logger.Println(respSlice[numInResp])
-			acts := GetActionsFromString(respSlice[numInResp])
-			nChat[len(nChat)-1].Content = fullRespText
-			disconnect = PerformActions(nChat, acts, robot, stopStop)
-			if disconnect {
-				break
-			}
-			numInResp = numInResp + 1
-		}
-		if !vars.Config().Knowledge.CommandsEnable {
-			stopTTSLoop = true
-			for range TTSLoopStopped {
-				break
+			select {
+			case sentence, ok = <-sentences:
+			case <-speakCtx.Done():
 			}
 		}
+		stopTTSLoop()
 		time.Sleep(time.Millisecond * 100)
-		// if isKG {
-		// 	robot.Conn.PlayAnimation(
-		// 		ctx,
-		// 		&vectorpb.PlayAnimationRequest{
-		// 			Animation: &vectorpb.Animation{
-		// 				Name: "anim_knowledgegraph_success_01",
-		// 			},
-		// 			Loops: 1,
-		// 		},
-		// 	)
-		// 	time.Sleep(time.Millisecond * 3300)
-		// }
-		if !interrupted {
-			stopStop <- true
-			stop <- true
-		}
+		stopSpeaking()
+		signalStop(stop)
 	}
 	return "", nil
 }
 
 func KGSim(esn string, textToSay string) error {
-	ctx := context.Background()
 	robot, err := botconn.Get(esn)
 	if err != nil {
 		return err
 	}
-	controlRequest := &vectorpb.BehaviorControlRequest{
-		RequestType: &vectorpb.BehaviorControlRequest_ControlRequest{
-			ControlRequest: &vectorpb.ControlRequest{
-				Priority: vectorpb.ControlRequest_OVERRIDE_BEHAVIORS,
-			},
-		},
-	}
 	go func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		start := make(chan bool)
-		stop := make(chan bool)
-
-		go func() {
-			// * begin - modified from official vector-go-sdk
-			r, err := robot.Conn.BehaviorControl(
-				ctx,
-			)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-
-			if err := r.Send(controlRequest); err != nil {
-				log.Println(err)
-				return
-			}
-
-			for {
-				ctrlresp, err := r.Recv()
-				if err != nil {
-					log.Println(err)
-					return
-				}
-				if ctrlresp.GetControlGrantedResponse() != nil {
-					start <- true
-					break
-				}
-			}
-
-			<-stop
-			logger.Println("KGSim: releasing behavior control (interrupt)")
-			if err := r.Send(
-				&vectorpb.BehaviorControlRequest{
-					RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
-						ControlRelease: &vectorpb.ControlRelease{},
-					},
-				},
-			); err != nil {
-				log.Println(err)
-			}
-			// * end - modified from official vector-go-sdk
-		}()
-
-		var stopTTSLoop bool
-		var TTSLoopStopped bool
+		stop := make(chan bool, 1)
+		BControl(robot, ctx, start, stop)
 		for range start {
 			time.Sleep(time.Millisecond * 300)
 			robot.Conn.PlayAnimation(
@@ -541,23 +439,7 @@ func KGSim(esn string, textToSay string) error {
 					Loops: 1,
 				},
 			)
-			go func() {
-				for {
-					if stopTTSLoop {
-						TTSLoopStopped = true
-						break
-					}
-					robot.Conn.PlayAnimation(
-						ctx,
-						&vectorpb.PlayAnimationRequest{
-							Animation: &vectorpb.Animation{
-								Name: "anim_tts_loop_02",
-							},
-							Loops: 1,
-						},
-					)
-				}
-			}()
+			stopTTSLoop := loopAnimation(ctx, robot, "anim_tts_loop_02", 0)
 			textToSaySplit := strings.Split(textToSay, ". ")
 			for _, str := range textToSaySplit {
 				_, err := robot.Conn.SayText(
@@ -570,21 +452,12 @@ func KGSim(esn string, textToSay string) error {
 				)
 				if err != nil {
 					logger.Println("KG SayText error: " + err.Error())
-					stop <- true
 					break
 				}
 			}
-			stopTTSLoop = true
-			for {
-				if TTSLoopStopped {
-					break
-				} else {
-					time.Sleep(time.Millisecond * 10)
-				}
-			}
+			stopTTSLoop()
 			time.Sleep(time.Millisecond * 100)
-			//time.Sleep(time.Millisecond * 3300)
-			stop <- true
+			signalStop(stop)
 		}
 	}()
 	return nil

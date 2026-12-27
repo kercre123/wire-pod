@@ -2,16 +2,15 @@ package wirepod_ttr
 
 import (
 	"context"
-	"time"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vector"
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 )
 
-func InterruptKGSimWhenTouchedOrWaked(rob *vector.Vector, stop chan bool, stopStop chan bool) bool {
+func InterruptKGSimWhenTouchedOrWaked(ctx context.Context, rob *vector.Vector) bool {
 	strm, err := rob.Conn.EventStream(
-		context.Background(),
+		ctx,
 		&vectorpb.EventRequest{
 			ListType: &vectorpb.EventRequest_WhiteList{
 				WhiteList: &vectorpb.FilterList{
@@ -24,14 +23,6 @@ func InterruptKGSimWhenTouchedOrWaked(rob *vector.Vector, stop chan bool, stopSt
 		logger.Println("Couldn't make an event stream: " + err.Error())
 		return false
 	}
-	var stopFunc bool
-	go func() {
-		for range stopStop {
-			logger.Println("KG Interrupter has been stopped")
-			stopFunc = true
-			break
-		}
-	}()
 	var origTouchValue uint32
 	var origValueGotten bool
 	var valsAboveValue int
@@ -58,7 +49,9 @@ func InterruptKGSimWhenTouchedOrWaked(rob *vector.Vector, stop chan bool, stopSt
 			var resp *vectorpb.EventResponse
 			resp, err = strm.Recv()
 			if err != nil {
-				logger.Println("Event stream error: " + err.Error())
+				if ctx.Err() == nil {
+					logger.Println("Event stream error: " + err.Error())
+				}
 				return false
 			}
 			switch resp.Event.EventType.(type) {
@@ -78,13 +71,7 @@ func InterruptKGSimWhenTouchedOrWaked(rob *vector.Vector, stop chan bool, stopSt
 				stopResponse = true
 			}
 			if stopResponse {
-				stop <- true
-				time.Sleep(time.Second / 4)
 				return true
-			}
-			if stopFunc {
-				strm.CloseSend()
-				return false
 			}
 		}
 	}

@@ -21,6 +21,7 @@
 /chipper/customIntents.json
 /chipper/botConfig.json
 /chipper/jdocs/*.json
+*.corrupt
 /chipper/nvm
 /chipper/apiConfig.json
 /chipper/session-certs/0*

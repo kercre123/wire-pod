@@ -1,6 +1,9 @@
 package localization
 
-import "github.com/kercre123/wire-pod/chipper/pkg/vars"
+import (
+	"github.com/kercre123/wire-pod/chipper/pkg/logger"
+	"github.com/kercre123/wire-pod/chipper/pkg/vars"
+)
 
 var ValidVoskModels []string = []string{"en-US", "it-IT", "es-ES", "fr-FR", "de-DE", "pt-BR", "pl-PL", "zh-CN", "tr-TR", "ru-RU", "nt-NL", "uk-UA", "vi-VN", "ko-KR"}
 
@@ -251,9 +254,30 @@ func GetText(key string) string {
 	return data[0]
 }
 
-func ReloadVosk() {
+func ReloadVosk() error {
 	if vars.Config().STT.Service == "vosk" || vars.Config().STT.Service == "whisper.cpp" {
 		vars.IntentList, _ = vars.LoadIntents()
-		vars.SttInitFunc()
+		return vars.SttInitFunc()
 	}
+	return nil
+}
+
+func SwitchLanguage(language string) error {
+	prev := vars.Config()
+	vars.UpdateConfig(func(c *vars.APIConfig) {
+		c.STT.Language = language
+		c.PastInitialSetup = true
+	})
+	if err := ReloadVosk(); err != nil {
+		vars.UpdateConfig(func(c *vars.APIConfig) {
+			c.STT.Language = prev.STT.Language
+			c.PastInitialSetup = prev.PastInitialSetup
+		})
+		if rerr := ReloadVosk(); rerr != nil {
+			logger.Println("Error going back to the previous language: " + rerr.Error())
+		}
+		return err
+	}
+	vars.WriteConfigToDisk()
+	return nil
 }

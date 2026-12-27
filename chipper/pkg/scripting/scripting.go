@@ -232,12 +232,14 @@ func MakeLuaState(esn string, validating bool) (*lua.LState, error) {
 	if !validating {
 		rob, err := botconn.Get(esn)
 		if err != nil {
+			L.Close()
 			return nil, err
 		}
 		ctx, can := context.WithTimeout(context.Background(), time.Second*3)
 		defer can()
 		_, err = rob.Conn.BatteryState(ctx, &vectorpb.BatteryStateRequest{})
 		if err != nil {
+			L.Close()
 			return nil, err
 		}
 		ud.Value = &Bot{ESN: esn, Robot: rob}
@@ -275,11 +277,9 @@ func RunLuaScript(esn string, luaScript string) error {
 	}
 	defer L.Close()
 
-	if err := L.DoString(luaScript); err != nil {
-		return err
-	}
+	err = L.DoString(luaScript)
 	L.DoString("releaseBehaviorControl()")
-	return nil
+	return err
 }
 
 func ValidateLuaScript(luaScript string) error {

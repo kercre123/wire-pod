@@ -320,7 +320,7 @@ func Init() {
 	if _, err := os.Stat(JdocsPath); err == nil {
 		jsonBytes, _ := os.ReadFile(JdocsPath)
 		jdocsMu.Lock()
-		json.Unmarshal(jsonBytes, &botJdocs)
+		unmarshalOrBackup(JdocsPath, jsonBytes, &botJdocs)
 		jdocsMu.Unlock()
 		logger.Println("Loaded jdocs file")
 	}
@@ -329,7 +329,7 @@ func Init() {
 	botBytes, err := os.ReadFile(BotInfoPath)
 	if err == nil {
 		botInfoMu.Lock()
-		json.Unmarshal(botBytes, &botInfo)
+		unmarshalOrBackup(BotInfoPath, botBytes, &botInfo)
 		botInfoMu.Unlock()
 		var botList []string
 		for _, robot := range GetBotInfo().Robots {
@@ -350,6 +350,9 @@ func GetDownloadedVoskModels() {
 		return
 	}
 	for _, dir := range array {
+		if _, err := os.Stat(filepath.Join(VoskModelPath, dir.Name(), "model")); err != nil {
+			continue
+		}
 		AddDownloadedVoskModel(dir.Name())
 	}
 }
@@ -358,7 +361,7 @@ func LoadCustomIntents() {
 	jsonBytes, err := os.ReadFile(CustomIntentsPath)
 	if err == nil {
 		customIntentsMu.Lock()
-		json.Unmarshal(jsonBytes, &customIntents)
+		unmarshalOrBackup(CustomIntentsPath, jsonBytes, &customIntents)
 		customIntentsExists = true
 		customIntentsMu.Unlock()
 		logger.Println("Loaded custom intents:")

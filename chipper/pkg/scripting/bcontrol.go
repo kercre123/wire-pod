@@ -9,10 +9,13 @@ import (
 )
 
 func SetBControlFunctions(L *lua.LState) {
-	start := make(chan bool)
 	stop := make(chan bool)
 	currentlyAssumed := false
 	L.SetGlobal("assumeBehaviorControl", L.NewFunction(func(*lua.LState) int {
+		if currentlyAssumed {
+			return 0
+		}
+		start := make(chan bool)
 		robot := gRfLS(L)
 		priority := vectorpb.ControlRequest_OVERRIDE_BEHAVIORS
 		if priority != 0 && priority != 10 && priority != 20 && priority != 30 {
@@ -28,6 +31,7 @@ func SetBControlFunctions(L *lua.LState) {
 			},
 		}
 		go func() {
+			defer close(start)
 			// * begin - modified from official vector-go-sdk
 			r, err := robot.Conn.BehaviorControl(
 				context.Background(),
@@ -66,10 +70,7 @@ func SetBControlFunctions(L *lua.LState) {
 			}
 			// * end - modified from official vector-go-sdk
 		}()
-		for range start {
-			break
-		}
-		currentlyAssumed = true
+		currentlyAssumed = <-start
 		return 0
 	}))
 	L.SetGlobal("releaseBehaviorControl", L.NewFunction(func(*lua.LState) int {

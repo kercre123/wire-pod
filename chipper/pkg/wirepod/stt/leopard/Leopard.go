@@ -59,22 +59,25 @@ func Init() error {
 func STT(req sr.SpeechRequest) (transcribedText string, err error) {
 	BotNumMu.Lock()
 	BotNum = BotNum + 1
+	botNum := BotNum
 	BotNumMu.Unlock()
+	defer func() {
+		BotNumMu.Lock()
+		BotNum = BotNum - 1
+		BotNumMu.Unlock()
+	}()
 	logger.Println("(Bot " + req.Device + ", Leopard) Processing...")
 	var leopardSTT leopard.Leopard
 	speechIsDone := false
-	if BotNum > picovoiceInstances {
+	if botNum > picovoiceInstances {
 		fmt.Println("Too many bots are connected, sending error to bot " + req.Device)
 		return "", fmt.Errorf("too many bots are connected, max is 3")
 	} else {
-		leopardSTT = leopardSTTArray[BotNum-1]
+		leopardSTT = leopardSTTArray[botNum-1]
 	}
 	for {
 		_, err = req.GetNextStreamChunk()
 		if err != nil {
-			BotNumMu.Lock()
-			BotNum = BotNum - 1
-			BotNumMu.Unlock()
 			return "", err
 		}
 		speechIsDone, _ = req.DetectEndOfSpeech()
@@ -84,15 +87,10 @@ func STT(req sr.SpeechRequest) (transcribedText string, err error) {
 	}
 	transcribedTextPre, _, err := leopardSTT.Process(sr.BytesToSamples(req.DecodedMicData))
 	if err != nil {
-		BotNumMu.Lock()
-		BotNum = BotNum - 1
-		BotNumMu.Unlock()
 		logger.Println(err)
+		return "", err
 	}
 	transcribedText = strings.ToLower(transcribedTextPre)
 	logger.Println("Bot " + req.Device + " Transcribed text: " + transcribedText)
-	BotNumMu.Lock()
-	BotNum = BotNum - 1
-	BotNumMu.Unlock()
 	return transcribedText, nil
 }

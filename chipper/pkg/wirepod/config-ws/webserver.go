@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,7 +18,6 @@ import (
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 	"github.com/kercre123/wire-pod/chipper/pkg/webguard"
 	"github.com/kercre123/wire-pod/chipper/pkg/wirepod/localization"
-	processreqs "github.com/kercre123/wire-pod/chipper/pkg/wirepod/preqs"
 	botsetup "github.com/kercre123/wire-pod/chipper/pkg/wirepod/setup"
 )
 
@@ -59,8 +57,6 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
 		handleIsRunning(w)
 	case "delete_chats":
 		handleDeleteChats(w)
-	case "get_ota":
-		handleGetOTA(w, r)
 	case "get_version_info":
 		handleGetVersionInfo(w)
 	case "generate_certs":
@@ -81,6 +77,8 @@ func handleAddCustomIntent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	intent.Utterances = trimList(intent.Utterances)
+	intent.ExecArgs = trimList(intent.ExecArgs)
 	if anyEmpty(intent.Name, intent.Description, intent.Intent) || len(intent.Utterances) == 0 {
 		http.Error(w, "missing required field (name, description, utterances, and intent are required)", http.StatusBadRequest)
 		return
@@ -103,11 +101,16 @@ func handleEditCustomIntent(w http.ResponseWriter, r *http.Request) {
 	if !webguard.RequireJSON(w, r) {
 		return
 	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
 	var request struct {
 		Number int `json:"number"`
 		vars.CustomIntent
 	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	if err := json.Unmarshal(body, &request); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -117,34 +120,31 @@ func handleEditCustomIntent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := vars.EditCustomIntent(request.Number, func(intent *vars.CustomIntent) error {
-		if request.Name != "" {
-			intent.Name = request.Name
+	err = vars.EditCustomIntent(request.Number, func(intent *vars.CustomIntent) error {
+		old := *intent
+		intent.Utterances = nil
+		intent.ExecArgs = nil
+		if err := json.Unmarshal(body, intent); err != nil {
+			return err
 		}
-		if request.Description != "" {
-			intent.Description = request.Description
+		if intent.Name == "" {
+			intent.Name = old.Name
 		}
-		if len(request.Utterances) != 0 {
-			intent.Utterances = request.Utterances
+		if intent.Description == "" {
+			intent.Description = old.Description
 		}
-		if request.Intent != "" {
-			intent.Intent = request.Intent
+		if intent.Intent == "" {
+			intent.Intent = old.Intent
 		}
-		if request.Params.ParamName != "" {
-			intent.Params.ParamName = request.Params.ParamName
+		if intent.Utterances = trimList(intent.Utterances); len(intent.Utterances) == 0 {
+			intent.Utterances = old.Utterances
 		}
-		if request.Params.ParamValue != "" {
-			intent.Params.ParamValue = request.Params.ParamValue
+		if intent.ExecArgs == nil {
+			intent.ExecArgs = old.ExecArgs
+		} else {
+			intent.ExecArgs = trimList(intent.ExecArgs)
 		}
-		if request.Exec != "" {
-			intent.Exec = request.Exec
-		}
-		if request.LuaScript != "" {
-			intent.LuaScript = request.LuaScript
-		}
-		if len(request.ExecArgs) != 0 {
-			intent.ExecArgs = request.ExecArgs
-		}
+		intent.LuaScript = strings.TrimSpace(intent.LuaScript)
 		intent.IsSystemIntent = false
 		return nil
 	})
@@ -286,12 +286,16 @@ func handleSetSTTInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "service must be vosk or whisper", http.StatusBadRequest)
 		return
 	}
-	vars.UpdateConfig(func(c *vars.APIConfig) {
-		c.STT.Language = request.Language
-		c.PastInitialSetup = true
-	})
-	vars.WriteConfigToDisk()
-	processreqs.ReloadVosk()
+	if err := localization.SwitchLanguage(request.Language); err != nil {
+		logger.Println("Error switching language: " + err.Error())
+		if vars.Config().STT.Service == "vosk" {
+			go localization.DownloadVoskModel(request.Language)
+			fmt.Fprint(w, "downloading language model...")
+			return
+		}
+		http.Error(w, "error: the language could not be loaded, check the logs", http.StatusInternalServerError)
+		return
+	}
 	logger.Println("Reloaded voice processor successfully")
 	fmt.Fprint(w, "Language switched successfully.")
 }
@@ -332,41 +336,6 @@ func handleIsRunning(w http.ResponseWriter) {
 func handleDeleteChats(w http.ResponseWriter) {
 	vars.ClearRememberedChats()
 	fmt.Fprint(w, "done")
-}
-
-func handleGetOTA(w http.ResponseWriter, r *http.Request) {
-	otaName := strings.Split(r.URL.Path, "/")[3]
-	targetURL, err := url.Parse("https://archive.org/download/vector-pod-firmware/" + strings.TrimSpace(otaName))
-	if err != nil {
-		http.Error(w, "failed to parse URL", http.StatusInternalServerError)
-		return
-	}
-	req, err := http.NewRequest(r.Method, targetURL.String(), nil)
-	if err != nil {
-		http.Error(w, "failed to create request", http.StatusInternalServerError)
-		return
-	}
-	for key, values := range r.Header {
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		http.Error(w, "failed to perform request", http.StatusInternalServerError)
-		return
-	}
-	defer resp.Body.Close()
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-	_, err = io.Copy(w, resp.Body)
-	if err != nil {
-		http.Error(w, "failed to copy response body", http.StatusInternalServerError)
-	}
 }
 
 func handleGetVersionInfo(w http.ResponseWriter) {
@@ -553,6 +522,17 @@ func unmaskKey(submitted, current string) string {
 		return current
 	}
 	return submitted
+}
+
+func trimList(list []string) []string {
+	var out []string
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func anyEmpty(values ...string) bool {
