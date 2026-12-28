@@ -2,7 +2,6 @@ package wirepod_ttr
 
 import (
 	"context"
-	"log"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vector"
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
@@ -10,55 +9,10 @@ import (
 )
 
 func sayText(robot *vector.Vector, text string) {
-	controlRequest := &vectorpb.BehaviorControlRequest{
-		RequestType: &vectorpb.BehaviorControlRequest_ControlRequest{
-			ControlRequest: &vectorpb.ControlRequest{
-				Priority: vectorpb.ControlRequest_OVERRIDE_BEHAVIORS,
-			},
-		},
-	}
 	go func() {
 		start := make(chan bool)
-		stop := make(chan bool)
-		go func() {
-			// * begin - modified from official vector-go-sdk
-			r, err := robot.Conn.BehaviorControl(
-				context.Background(),
-			)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-
-			if err := r.Send(controlRequest); err != nil {
-				log.Println(err)
-				return
-			}
-
-			for {
-				ctrlresp, err := r.Recv()
-				if err != nil {
-					log.Println(err)
-					return
-				}
-				if ctrlresp.GetControlGrantedResponse() != nil {
-					start <- true
-					break
-				}
-			}
-
-			<-stop
-			if err := r.Send(
-				&vectorpb.BehaviorControlRequest{
-					RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
-						ControlRelease: &vectorpb.ControlRelease{},
-					},
-				},
-			); err != nil {
-				log.Println(err)
-			}
-			// * end - modified from official vector-go-sdk
-		}()
+		stop := make(chan bool, 1)
+		BControl(robot, context.Background(), start, stop)
 		for range start {
 			robot.Conn.SayText(
 				context.Background(),
@@ -68,9 +22,16 @@ func sayText(robot *vector.Vector, text string) {
 					DurationScalar: 1.0,
 				},
 			)
-			stop <- true
+			signalStop(stop)
 		}
 	}()
+}
+
+func signalStop(stop chan bool) {
+	select {
+	case stop <- true:
+	default:
+	}
 }
 
 func BControl(robot *vector.Vector, ctx context.Context, start, stop chan bool) {
@@ -83,6 +44,9 @@ func BControl(robot *vector.Vector, ctx context.Context, start, stop chan bool) 
 	}
 
 	go func() {
+		defer close(start)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		// * begin - modified from official vector-go-sdk
 		r, err := robot.Conn.BehaviorControl(
 			ctx,
@@ -104,12 +68,21 @@ func BControl(robot *vector.Vector, ctx context.Context, start, stop chan bool) 
 				return
 			}
 			if ctrlresp.GetControlGrantedResponse() != nil {
-				start <- true
 				break
 			}
 		}
 
-		<-stop
+		select {
+		case start <- true:
+			select {
+			case <-stop:
+			case <-ctx.Done():
+				return
+			}
+		case <-stop:
+		case <-ctx.Done():
+			return
+		}
 		logger.Println("KGSim: releasing behavior control (interrupt)")
 		if err := r.Send(
 			&vectorpb.BehaviorControlRequest{

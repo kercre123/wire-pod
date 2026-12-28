@@ -178,7 +178,7 @@ func highPassFilter(data []byte) []byte {
 	sampleRate := 16000
 	cutoffFreq := 300.0
 	samples, err := bytesToInt16(data)
-	if err != nil {
+	if err != nil || len(samples) == 0 {
 		return nil
 	}
 	samples = applyGain(samples, 5)

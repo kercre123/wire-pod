@@ -128,6 +128,10 @@ func StartFromProgramInit(sttInitFunc func() error, sttHandlerFunc interface{}, 
 	}
 	err := BeginWirepodSpecific(sttInitFunc, sttHandlerFunc, voiceProcessorName)
 	if err != nil {
+		logger.Println("Voice processor error: " + err.Error())
+		vars.UpdateConfig(func(c *vars.APIConfig) {
+			c.PastInitialSetup = false
+		})
 		logger.Println("\033[33m\033[1mWire-pod is not setup. Use the webserver at port 8080 to set up wire-pod.\033[0m")
 	} else if !vars.Config().PastInitialSetup {
 		logger.Println("\033[33m\033[1mWire-pod is not setup. Use the webserver at port 8080 to set up wire-pod.\033[0m")

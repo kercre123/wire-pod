@@ -15,6 +15,10 @@ function escapeHTML(value) {
     .replace(/'/g, "&#39;");
 }
 
+function splitList(value) {
+  return value.split(",").map((s) => s.trim()).filter((s) => s !== "");
+}
+
 function updateIntentSelection(element) {
   fetch("/api/get_custom_intents_json")
     .then((response) => response.json())
@@ -25,10 +29,10 @@ function updateIntentSelection(element) {
         const select = document.createElement("select");
         select.name = `${element}intents`;
         select.id = `${element}intents`;
-        listResponse.forEach((intent) => {
+        listResponse.forEach((intent, index) => {
           if (!intent.issystem) {
             const option = document.createElement("option");
-            option.value = intent.name;
+            option.value = index;
             option.text = intent.name;
             select.appendChild(option);
           }
@@ -85,7 +89,7 @@ function createIntentSelect(element) {
 }
 
 function editFormCreate() {
-  const intentNumber = getE("editSelectintents").selectedIndex;
+  const intentNumber = Number(getE("editSelectintents").value);
 
   fetch("/api/get_custom_intents_json")
     .then((response) => response.json())
@@ -111,7 +115,7 @@ function editFormCreate() {
           <label for="exec">Exec:<br><input type="text" id="exec" value="${escapeHTML(intent.exec)}"></label><br>
           <label for="execargs">Exec Args:<br><input type="text" id="execargs" value="${escapeHTML((intent.execargs || []).join(","))}"></label><br>
           <label for="luascript">Lua code to run:</label><br><textarea id="luascript">${escapeHTML(intent.luascript)}</textarea>
-          <button onclick="editIntent(${intentNumber})">Submit</button>
+          <button type="button" onclick="editIntent(${intentNumber})">Submit</button>
         `;
         //form.querySelector("#submit").onclick = () => editIntent(intentNumber);
         getE("editIntentForm").innerHTML = "";
@@ -131,14 +135,14 @@ function editIntent(intentNumber) {
     number: intentNumber + 1,
     name: getE("name").value,
     description: getE("description").value,
-    utterances: getE("utterances").value.split(","),
+    utterances: splitList(getE("utterances").value),
     intent: getE("intent").value,
     params: {
       paramname: getE("paramname").value,
       paramvalue: getE("paramvalue").value,
     },
     exec: getE("exec").value,
-    execargs: getE("execargs").value.split(","),
+    execargs: splitList(getE("execargs").value),
     luascript: getE("luascript").value,
   };
 
@@ -159,7 +163,7 @@ function editIntent(intentNumber) {
 }
 
 function deleteSelectedIntent() {
-  const intentNumber = getE("editSelectintents").selectedIndex + 1;
+  const intentNumber = Number(getE("editSelectintents").value) + 1;
 
   fetch("/api/remove_custom_intent", {
     method: "POST",
@@ -182,17 +186,17 @@ function sendIntentAdd() {
   const data = {
     name: form.elements["nameAdd"].value,
     description: form.elements["descriptionAdd"].value,
-    utterances: form.elements["utterancesAdd"].value.split(","),
+    utterances: splitList(form.elements["utterancesAdd"].value),
     intent: form.elements["intentAddSelectintents"].value,
     params: {
       paramname: form.elements["paramnameAdd"].value,
       paramvalue: form.elements["paramvalueAdd"].value,
     },
     exec: form.elements["execAdd"].value,
-    execargs: form.elements["execAddArgs"].value.split(","),
+    execargs: splitList(form.elements["execAddArgs"].value),
     luascript: form.elements["luaAdd"].value,
   };
-  if (!data.name || !data.description || !data.utterances) {
+  if (!data.name || !data.description || data.utterances.length === 0) {
     displayMessage("addIntentStatus", "A required input is missing. You need a name, description, and utterances.");
     alert("A required input is missing. You need a name, description, and utterances.")
     return

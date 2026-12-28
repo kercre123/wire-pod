@@ -2,6 +2,7 @@ package wirepod_ttr
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -160,6 +161,32 @@ type openWeatherMapForecastAPIResponseStruct struct {
 	List    []openWeatherMapAPIResponseStruct `json:"list"`
 }
 
+var weatherClient = &http.Client{Timeout: 10 * time.Second}
+
+func weatherRequest(apiURL string, params url.Values, v any) error {
+	resp, err := weatherClient.Get(apiURL + "?" + params.Encode())
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return urlErr.Err
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return json.Unmarshal(body, v)
+}
+
+func weatherPlaceholder(location string) (string, string, string, string, string, string) {
+	return "undefined", "false", "test", location, "120", "C"
+}
+
 func getWeather(location string, botUnits string, hoursFromNow int) (string, string, string, string, string, string) {
 	var weatherEnabled bool
 	var condition string
@@ -204,14 +231,11 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 			params.Add("key", weatherAPIKey)
 			params.Add("q", location)
 			params.Add("aqi", "no")
-			url := "http://api.weatherapi.com/v1/current.json"
-			resp, err := http.PostForm(url, params)
-			if err != nil {
-				panic(err)
+			var weatherStruct weatherAPIResponseStruct
+			if err := weatherRequest("http://api.weatherapi.com/v1/current.json", params, &weatherStruct); err != nil {
+				logger.Println("Weather API error: " + err.Error())
+				return weatherPlaceholder(location)
 			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			weatherResponse := string(body)
 			var weatherAPICladMap weatherAPICladStruct
 			mapPath := ""
 			if runtime.GOOS == "android" || runtime.GOOS == "ios" {
@@ -221,8 +245,6 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 			}
 			jsonFile, _ := os.ReadFile(mapPath)
 			json.Unmarshal(jsonFile, &weatherAPICladMap)
-			var weatherStruct weatherAPIResponseStruct
-			json.Unmarshal([]byte(weatherResponse), &weatherStruct)
 			var matchedValue bool
 			for _, b := range weatherAPICladMap {
 				if b.APIValue == weatherStruct.Current.Condition.Text {
@@ -248,31 +270,18 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 		} else if weatherAPIProvider == "openweathermap.org" {
 			// First use geocoding api to convert location into coordinates
 			// E.G. http://api.openweathermap.org/geo/1.0/direct?q={city name},{state code},{country code}&limit={limit}&appid={API key}
-			url := "http://api.openweathermap.org/geo/1.0/direct?q=" + url.QueryEscape(location) + "&limit=1&appid=" + weatherAPIKey
-			resp, err := http.Get(url)
-			if err != nil {
-				logger.Println(err)
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			geoCodingResponse := string(body)
-
+			params := url.Values{}
+			params.Add("q", location)
+			params.Add("limit", "1")
+			params.Add("appid", weatherAPIKey)
 			var geoCodingInfoStruct []openWeatherMapAPIGeoCodingStruct
-
-			err = json.Unmarshal([]byte(geoCodingResponse), &geoCodingInfoStruct)
-			if err != nil {
-				logger.Println(err)
-				logger.Println("Geolocation API error: " + geoCodingResponse)
+			if err := weatherRequest("http://api.openweathermap.org/geo/1.0/direct", params, &geoCodingInfoStruct); err != nil {
+				logger.Println("Geolocation API error: " + err.Error())
+				return weatherPlaceholder(location)
 			}
 			if len(geoCodingInfoStruct) == 0 {
 				logger.Println("Geo provided no response.")
-				condition = "undefined"
-				is_forecast = "false"
-				local_datetime = "test"              // preferably local time in UTC ISO 8601 format ("2022-06-15 12:21:22.123")
-				speakable_location_string = location // preferably the processed location
-				temperature = "120"
-				temperature_unit = "C"
-				return condition, is_forecast, local_datetime, speakable_location_string, temperature, temperature_unit
+				return weatherPlaceholder(location)
 			}
 			Lat := fmt.Sprintf("%f", geoCodingInfoStruct[0].Lat)
 			Lon := fmt.Sprintf("%f", geoCodingInfoStruct[0].Lon)
@@ -286,32 +295,33 @@ func getWeather(location string, botUnits string, hoursFromNow int) (string, str
 			if weatherAPIUnit == "F" {
 				units = "imperial"
 			}
-			if hoursFromNow == 0 {
-				url = "https://api.openweathermap.org/data/2.5/weather?lat=" + Lat + "&lon=" + Lon + "&units=" + units + "&appid=" + weatherAPIKey
-			} else {
-				url = "https://api.openweathermap.org/data/2.5/forecast?lat=" + Lat + "&lon=" + Lon + "&units=" + units + "&appid=" + weatherAPIKey
-			}
-			resp, err = http.Get(url)
-			if err != nil {
-				panic(err)
-			}
-			defer resp.Body.Close()
-			body, _ = io.ReadAll(resp.Body)
-			weatherResponse := string(body)
+			params = url.Values{}
+			params.Add("lat", Lat)
+			params.Add("lon", Lon)
+			params.Add("units", units)
+			params.Add("appid", weatherAPIKey)
 			var openWeatherMapAPIResponse openWeatherMapAPIResponseStruct
+			var err error
 
 			if hoursFromNow > 0 {
 				// Forecast request: free API results are returned in 3 hours slots
 				var openWeatherMapForecastAPIResponse openWeatherMapForecastAPIResponseStruct
-				err = json.Unmarshal([]byte(weatherResponse), &openWeatherMapForecastAPIResponse)
-				openWeatherMapAPIResponse = openWeatherMapForecastAPIResponse.List[hoursFromNow/3]
+				err = weatherRequest("https://api.openweathermap.org/data/2.5/forecast", params, &openWeatherMapForecastAPIResponse)
+				if err == nil && hoursFromNow/3 < len(openWeatherMapForecastAPIResponse.List) {
+					openWeatherMapAPIResponse = openWeatherMapForecastAPIResponse.List[hoursFromNow/3]
+				}
 			} else {
 				// Current weather request
-				err = json.Unmarshal([]byte(weatherResponse), &openWeatherMapAPIResponse)
+				err = weatherRequest("https://api.openweathermap.org/data/2.5/weather", params, &openWeatherMapAPIResponse)
 			}
 
 			if err != nil {
-				panic(err)
+				logger.Println("Weather API error: " + err.Error())
+				return weatherPlaceholder(location)
+			}
+			if len(openWeatherMapAPIResponse.Weather) == 0 {
+				logger.Println("Weather API returned no weather")
+				return weatherPlaceholder(location)
 			}
 
 			conditionCode := openWeatherMapAPIResponse.Weather[0].Id

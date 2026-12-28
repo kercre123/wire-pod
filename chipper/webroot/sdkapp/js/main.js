@@ -223,7 +223,7 @@ function getPhotos() {
     }
     imageIds = JSON.parse(xhr.response);
     for (var i = 0; i < imageIds.length; i++) {
-      imgId = imageIds[i];
+      const imgId = imageIds[i];
       var thumb = document.createElement("div");
       var thumbLink = document.createElement("a");
       var thumbPic = document.createElement("img");
@@ -271,7 +271,7 @@ function sendLocation() {
   let xhr = new XMLHttpRequest();
   xhr.open(
     "POST",
-    "/api-sdk/location?serial=" + esn + "&location=" + locationInput
+    "/api-sdk/location?serial=" + esn + "&location=" + encodeURIComponent(locationInput)
   );
   xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
   xhr.send();

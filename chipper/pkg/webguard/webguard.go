@@ -105,7 +105,7 @@ func originAllowed(r *http.Request) bool {
 }
 
 func isGuardedPath(p string) bool {
-	return strings.HasPrefix(p, "/api") || strings.HasPrefix(p, "/cam-stream")
+	return strings.HasPrefix(p, "/api") || strings.HasPrefix(p, "/cam-stream") || strings.HasPrefix(p, "/delete_bot")
 }
 
 func Guard(next http.Handler) http.Handler {

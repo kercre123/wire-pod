@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,21 +111,37 @@ func DownloadVoskModel(language string) {
 		filep = tmp.Name()
 		tmp.Close()
 	}
-	destpath := filepath.Join(vars.VoskModelPath, language) + "/"
-	DownloadFile(url, filep)
-	UnzipFile(filep, destpath)
-	os.Rename(destpath+strings.TrimSuffix(filename, ".zip"), destpath+"model")
-	os.Remove(filep)
-	vars.AddDownloadedVoskModel(language)
+	defer os.Remove(filep)
+	destpath := filepath.Join(vars.VoskModelPath, language)
+	if err := installModel(url, filep, destpath, strings.TrimSuffix(filename, ".zip")); err != nil {
+		logger.Println("Error downloading model: " + err.Error())
+		os.RemoveAll(destpath)
+		setDownloadStatus("error downloading: " + err.Error())
+		return
+	}
 	setDownloadStatus("Reloading voice processor")
-	vars.UpdateConfig(func(c *vars.APIConfig) {
-		c.STT.Language = language
-		c.PastInitialSetup = true
-	})
-	vars.WriteConfigToDisk()
-	ReloadVosk()
+	if err := SwitchLanguage(language); err != nil {
+		logger.Println("Error loading model: " + err.Error())
+		os.RemoveAll(destpath)
+		setDownloadStatus("error loading model: " + err.Error())
+		return
+	}
+	vars.AddDownloadedVoskModel(language)
 	logger.Println("Reloaded voice processor successfully")
 	setDownloadStatus("success")
+}
+
+func installModel(url, zipPath, destpath, modelName string) error {
+	if err := DownloadFile(url, zipPath); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(destpath); err != nil {
+		return err
+	}
+	if err := UnzipFile(zipPath, destpath); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(destpath, modelName), filepath.Join(destpath, "model"))
 }
 
 func PrintDownloadPercent(done chan int64, path string, total int64) {
@@ -140,6 +155,10 @@ func PrintDownloadPercent(done chan int64, path string, total int64) {
 		if err != nil {
 			continue
 		}
+		if total <= 0 {
+			setDownloadStatus("Model download status: " + fmt.Sprint(fi.Size()/1000000) + " MB")
+			continue
+		}
 		size := fi.Size()
 		if size == 0 {
 			size = 1
@@ -149,64 +168,59 @@ func PrintDownloadPercent(done chan int64, path string, total int64) {
 	}
 }
 
-func DownloadFile(url string, dest string) {
+func DownloadFile(url string, dest string) error {
 	logger.Println("Downloading " + url + " to " + dest)
-	out, _ := os.Create(dest)
-	defer out.Close()
-	headResp, err := downloadClient.Head(url)
+	out, err := os.Create(dest)
 	if err != nil {
-		logger.Println(err)
-		setDownloadStatus("error: " + err.Error())
-		return
+		return err
 	}
-	defer headResp.Body.Close()
-	size, _ := strconv.Atoi(headResp.Header.Get("Content-Length"))
-	done := make(chan int64)
-	defer close(done)
-	go PrintDownloadPercent(done, dest, int64(size))
+	defer out.Close()
 	resp, err := downloadClient.Get(url)
 	if err != nil {
-		setDownloadStatus("error: " + err.Error())
-		logger.Println(err)
-		return
+		return err
 	}
 	defer resp.Body.Close()
-	io.Copy(out, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status: %s", resp.Status)
+	}
+	done := make(chan int64)
+	defer close(done)
+	go PrintDownloadPercent(done, dest, resp.ContentLength)
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		return err
+	}
 	setDownloadStatus("Completed download")
+	return nil
 }
 
-func UnzipFile(file, dest string) {
+func UnzipFile(file, dest string) error {
 	zipReader, err := zip.OpenReader(file)
 	if err != nil {
-		setDownloadStatus("error downloading: " + err.Error())
-		logger.Println("error opening zip file:", err)
-		return
+		return err
 	}
 	defer zipReader.Close()
 	setDownloadStatus("Unpacking model...")
 
 	cleanDest, err := filepath.Abs(dest)
 	if err != nil {
-		setDownloadStatus("error downloading: " + err.Error())
-		return
+		return err
 	}
 	for _, f := range zipReader.File {
 		path := filepath.Join(cleanDest, f.Name)
 		if path != cleanDest && !strings.HasPrefix(path, cleanDest+string(os.PathSeparator)) {
-			setDownloadStatus("error downloading: zip entry escapes destination: " + f.Name)
-			logger.Println("Refusing zip entry outside destination: " + f.Name)
-			return
+			return fmt.Errorf("zip entry escapes destination: %s", f.Name)
 		}
 		if f.FileInfo().IsDir() {
-			os.MkdirAll(path, 0755)
+			if err := os.MkdirAll(path, 0755); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := unzipEntry(f, path); err != nil {
-			setDownloadStatus("error downloading: " + err.Error())
-			logger.Println("Error unpacking zip entry:", err)
-			return
+			return err
 		}
 	}
+	return nil
 }
 
 func unzipEntry(f *zip.File, path string) error {

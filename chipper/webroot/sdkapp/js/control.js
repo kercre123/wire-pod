@@ -127,7 +127,7 @@ function stopCamStream() {
 
 function sayText() {
   sayTextValue = document.getElementById("textSay").value;
-  sendForm("/api-sdk/say_text?text=" + sayTextValue);
+  sendForm("/api-sdk/say_text?text=" + encodeURIComponent(sayTextValue));
 }
 
 keysPressed["w"] = false;

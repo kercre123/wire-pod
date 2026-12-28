@@ -703,6 +703,10 @@ func BeginServer() {
 	}
 	http.HandleFunc("/api-sdk/", SdkapiHandler)
 	http.HandleFunc("/delete_bot", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "must use POST", http.StatusMethodNotAllowed)
+			return
+		}
 		if err := deleteBotViaSerial(r.FormValue("serial")); err != nil {
 			fmt.Fprint(w, "error: "+err.Error())
 			return

@@ -125,12 +125,11 @@ func ReadConfig() {
 			logger.Println(err)
 			return
 		}
-		err = json.Unmarshal(configBytes, &apiCfg)
+		err = unmarshalOrBackup(ApiConfigPath, configBytes, &apiCfg)
 		if err != nil {
-			apiCfg.Knowledge.Enable = false
-			apiCfg.Weather.Enable = false
-			logger.Println("Failed to unmarshal API config JSON")
-			logger.Println(err)
+			apiCfg = APIConfig{}
+			CreateConfigFromEnv()
+			logger.Println("API config JSON was unreadable, created a new one")
 			return
 		}
 		// stt service is the only thing controlled by shell

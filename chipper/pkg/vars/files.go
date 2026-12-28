@@ -1,10 +1,13 @@
 package vars
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 )
 
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -29,6 +32,19 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func unmarshalOrBackup(path string, data []byte, v any) error {
+	err := json.Unmarshal(data, v)
+	if err == nil {
+		return nil
+	}
+	backup := path + ".corrupt"
+	logger.Println("Failed to parse " + path + ", saving a copy to " + backup + ": " + err.Error())
+	if werr := WriteFileAtomic(backup, data, 0600); werr != nil {
+		logger.Println("Failed to save " + backup + ": " + werr.Error())
+	}
+	return err
 }
 
 func HostOnly(addr string) string {

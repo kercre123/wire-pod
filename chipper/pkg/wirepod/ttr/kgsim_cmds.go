@@ -3,11 +3,11 @@ package wirepod_ttr
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vector"
@@ -387,21 +387,23 @@ func DoSayText_OpenAI(robot *vector.Vector, input string) error {
 	return nil
 }
 
-func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector, stopStop chan bool) {
-	stopImaging := false
-	go func() {
-		for range stopStop {
-			stopImaging = true
-			break
-		}
-	}()
+func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector) {
 	logger.Println("Get image here...")
 	// get image
 	robot.Conn.EnableMirrorMode(context.Background(), &vectorpb.EnableMirrorModeRequest{
 		Enable: true,
 	})
+	disableMirrorMode := func() {
+		robot.Conn.EnableMirrorMode(
+			context.Background(),
+			&vectorpb.EnableMirrorModeRequest{
+				Enable: false,
+			},
+		)
+	}
 	for i := 3; i > 0; i-- {
-		if stopImaging {
+		if ctx.Err() != nil {
+			disableMirrorMode()
 			return
 		}
 		time.Sleep(time.Millisecond * 300)
@@ -413,22 +415,18 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 				DurationScalar: 1.05,
 			},
 		)
-		if stopImaging {
-			return
-		}
 	}
-	resp, _ := robot.Conn.CaptureSingleImage(
-		context.Background(),
+	resp, err := robot.Conn.CaptureSingleImage(
+		ctx,
 		&vectorpb.CaptureSingleImageRequest{
 			EnableHighResolution: true,
 		},
 	)
-	robot.Conn.EnableMirrorMode(
-		context.Background(),
-		&vectorpb.EnableMirrorModeRequest{
-			Enable: false,
-		},
-	)
+	disableMirrorMode()
+	if err != nil {
+		logger.Println("Error capturing image: " + err.Error())
+		return
+	}
 	go func() {
 		robot.Conn.PlayAnimation(
 			context.Background(),
@@ -458,30 +456,11 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 	})
 
 	// recreate openai
-	var fullRespText string
-	var fullRespSlice []string
-	var isDone bool
-	var c *openai.Client
-	switch vars.Config().Knowledge.Provider {
-	case "together":
-		if vars.Config().Knowledge.Model == "" {
-			vars.UpdateConfig(func(c *vars.APIConfig) {
-				c.Knowledge.Model = "meta-llama/Llama-2-70b-chat-hf"
-			})
-			vars.WriteConfigToDisk()
-		}
-		conf := openai.DefaultConfig(vars.Config().Knowledge.Key)
-		conf.BaseURL = "https://api.together.xyz/v1"
-		c = openai.NewClientWithConfig(conf)
-	case "openai":
-		c = openai.NewClient(vars.Config().Knowledge.Key)
-	case "custom":
-		conf := openai.DefaultConfig(vars.Config().Knowledge.Key)
-		conf.BaseURL = vars.Config().Knowledge.Endpoint
-		c = openai.NewClientWithConfig(conf)
+	c, err := newLLMClient("meta-llama/Llama-2-70b-chat-hf")
+	if err != nil {
+		logger.Println("LLM error: " + err.Error())
+		return
 	}
-	ctx := context.Background()
-	speakReady := make(chan string)
 
 	aireq := openai.ChatCompletionRequest{
 		MaxCompletionTokens: 2048,
@@ -499,7 +478,7 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 		logger.Println("Using " + vars.Config().Knowledge.Model)
 		aireq.Model = vars.Config().Knowledge.Model
 	}
-	if stopImaging {
+	if ctx.Err() != nil {
 		return
 	}
 	stream, err := c.CreateChatCompletionStream(ctx, aireq)
@@ -520,86 +499,19 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 			return
 		}
 	}
-	//defer stream.Close()
 
 	fmt.Println("LLM stream response: ")
-	go func() {
-		defer close(speakReady)
-		pushSentence := func(sentence string) {
-			fullRespSlice = append(fullRespSlice, sentence)
-			select {
-			case speakReady <- sentence:
-			default:
-			}
-		}
-		for {
-			response, err := stream.Recv()
-			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					logger.Println("Stream error: " + err.Error())
-				}
-				if strings.TrimSpace(fullRespText) != "" {
-					logger.Println("LLM debug: there is content after the last punctuation mark")
-					pushSentence(strings.TrimSpace(fullRespText))
-					fullRespText = ""
-				}
-				newStr := strings.Join(fullRespSlice, " ")
-				isDone = true
-				if newStr == "" {
-					logger.Println("LLM returned no response")
-					return
-				}
-				if vars.Config().Knowledge.SaveChat {
-					Remember(msgs[len(msgs)-1],
-						openai.ChatCompletionMessage{
-							Role:    openai.ChatMessageRoleAssistant,
-							Content: newStr,
-						},
-						robot.Cfg.SerialNo)
-				}
-				logger.LogUI("LLM response for " + robot.Cfg.SerialNo + ": " + newStr)
-				logger.Println("LLM stream finished")
+	sentences := make(chan string, 256)
+	go streamSentences(ctx, stream, sentences, robot.Cfg.SerialNo, msgs[len(msgs)-1])
+	for {
+		select {
+		case sentence, ok := <-sentences:
+			if !ok || ctx.Err() != nil {
 				return
 			}
-
-			if len(response.Choices) == 0 {
-				continue
-			}
-
-			fullRespText = fullRespText + removeSpecialCharacters(response.Choices[0].Delta.Content)
-			for {
-				idx, sep := findSentenceEnd(fullRespText)
-				if idx == -1 {
-					break
-				}
-				sentence := strings.TrimSpace(fullRespText[:idx+len(sep)])
-				fullRespText = fullRespText[idx+len(sep):]
-				pushSentence(sentence)
-			}
-		}
-	}()
-	numInResp := 0
-	for {
-		if stopImaging {
-			return
-		}
-		respSlice := fullRespSlice
-		if len(respSlice)-1 < numInResp {
-			if !isDone {
-				logger.Println("Waiting for more content from LLM...")
-				for range speakReady {
-					respSlice = fullRespSlice
-					break
-				}
-			} else {
-				break
-			}
-		}
-		logger.Println(respSlice[numInResp])
-		acts := GetActionsFromString(respSlice[numInResp])
-		PerformActions(msgs, acts, robot, stopStop)
-		numInResp = numInResp + 1
-		if stopImaging {
+			logger.Println(sentence)
+			PerformActions(ctx, msgs, GetActionsFromString(sentence), robot)
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -610,16 +522,10 @@ func DoNewRequest(robot *vector.Vector) {
 	robot.Conn.AppIntent(context.Background(), &vectorpb.AppIntentRequest{Intent: "knowledge_question"})
 }
 
-func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector, stopStop chan bool) bool {
+func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector) bool {
 	// assuming we have behavior control already
-	stopPerforming := false
-	go func() {
-		for range stopStop {
-			stopPerforming = true
-		}
-	}()
 	for _, action := range actions {
-		if stopPerforming {
+		if ctx.Err() != nil {
 			return false
 		}
 		switch {
@@ -633,7 +539,7 @@ func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, 
 			go DoNewRequest(robot)
 			return true
 		case action.Action == ActionGetImage:
-			DoGetImage(msgs, action.Parameter, robot, stopStop)
+			DoGetImage(ctx, msgs, action.Parameter, robot)
 			return true
 		case action.Action == ActionPlaySound:
 			DoPlaySound(action.Parameter, robot)
@@ -643,57 +549,23 @@ func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, 
 	return false
 }
 
+func animQueue(esn string) *sync.Mutex {
+	queue, _ := animQueues.LoadOrStore(esn, &sync.Mutex{})
+	return queue.(*sync.Mutex)
+}
+
 func WaitForAnim_Queue(esn string) {
-	for i, q := range AnimationQueues {
-		if q.ESN == esn {
-			if q.AnimCurrentlyPlaying {
-				for range AnimationQueues[i].AnimDone {
-					break
-				}
-				return
-			}
-		}
-	}
+	queue := animQueue(esn)
+	queue.Lock()
+	queue.Unlock()
 }
 
 func StartAnim_Queue(esn string) {
-	// if animation is already playing, just wait for it to be done
-	for i, q := range AnimationQueues {
-		if q.ESN == esn {
-			if q.AnimCurrentlyPlaying {
-				for range AnimationQueues[i].AnimDone {
-					logger.Println("(waiting for animation to be done...)")
-					break
-				}
-			} else {
-				AnimationQueues[i].AnimCurrentlyPlaying = true
-			}
-			return
-		}
-	}
-	var aq AnimationQueue
-	aq.AnimCurrentlyPlaying = true
-	aq.AnimDone = make(chan bool)
-	aq.ESN = esn
-	AnimationQueues = append(AnimationQueues, aq)
+	animQueue(esn).Lock()
 }
 
 func StopAnim_Queue(esn string) {
-	for i, q := range AnimationQueues {
-		if q.ESN == esn {
-			AnimationQueues[i].AnimCurrentlyPlaying = false
-			select {
-			case AnimationQueues[i].AnimDone <- true:
-			default:
-			}
-		}
-	}
+	animQueue(esn).Unlock()
 }
 
-type AnimationQueue struct {
-	ESN                  string
-	AnimDone             chan bool
-	AnimCurrentlyPlaying bool
-}
-
-var AnimationQueues []AnimationQueue
+var animQueues sync.Map

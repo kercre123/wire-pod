@@ -202,7 +202,7 @@ func newRobot(esn string) (*Robot, error) {
 	if err != nil {
 		return nil, err
 	}
-	logger.Println("Connecting to " + esn + " with GUID " + info.GUID)
+	logger.Println("Connecting to " + esn)
 	vec, err := botconn.Get(esn)
 	if err != nil {
 		return nil, err
