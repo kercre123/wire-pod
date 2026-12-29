@@ -2,6 +2,7 @@ package botconn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ type Info struct {
 	Target string
 	GUID   string
 }
+
+var ErrUnknownRobot = errors.New("not found in bot info")
 
 type conn struct {
 	info   Info
@@ -60,7 +63,7 @@ func Lookup(esn string) (Info, error) {
 			}, nil
 		}
 	}
-	return Info{}, fmt.Errorf("robot %s not found in bot info", esn)
+	return Info{}, fmt.Errorf("robot %s %w", esn, ErrUnknownRobot)
 }
 
 func dial(info Info) (*vector.Vector, *client.Client, error) {

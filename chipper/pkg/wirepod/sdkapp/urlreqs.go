@@ -4,17 +4,45 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+
+	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 )
 
 var transCfg = &http.Transport{
 	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 }
 
-func updateSettings(robot *Robot, settings map[string]interface{}) error {
-	body, err := json.Marshal(map[string]interface{}{
+type EyeColor struct {
+	Enabled    bool     `json:"enabled"`
+	Hue        *float64 `json:"hue,omitempty"`
+	Saturation *float64 `json:"saturation,omitempty"`
+}
+
+type SettingsChange struct {
+	Volume         *int      `json:"master_volume,omitempty"`
+	EyeColor       *int      `json:"eye_color,omitempty"`
+	CustomEyeColor *EyeColor `json:"custom_eye_color,omitempty"`
+	Locale         *string   `json:"locale,omitempty"`
+	TimeZone       *string   `json:"time_zone,omitempty"`
+	Location       *string   `json:"default_location,omitempty"`
+	Clock24Hour    *bool     `json:"clock_24_hour,omitempty"`
+	Fahrenheit     *bool     `json:"temp_is_fahrenheit,omitempty"`
+	ButtonWakeword *int      `json:"button_wakeword,omitempty"`
+}
+
+func (r *Robot) ChangeSettings(change SettingsChange) error {
+	if change.EyeColor != nil && change.CustomEyeColor == nil {
+		change.CustomEyeColor = &EyeColor{Enabled: false}
+	}
+	return updateSettings(r, change)
+}
+
+func updateSettings(robot *Robot, settings any) error {
+	body, err := json.Marshal(map[string]any{
 		"update_settings": true,
 		"settings":        settings,
 	})
@@ -27,12 +55,29 @@ func updateSettings(robot *Robot, settings map[string]interface{}) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+robot.GUID)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: transCfg}
+	client := &http.Client{Transport: transCfg, Timeout: callTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var problem struct {
+			Message string `json:"message"`
+		}
+		json.NewDecoder(resp.Body).Decode(&problem)
+		if problem.Message != "" {
+			return fmt.Errorf("the robot replied with %s: %s", resp.Status, problem.Message)
+		}
+		return fmt.Errorf("the robot replied with %s", resp.Status)
+	}
+	var result struct {
+		Code vectorpb.ResultCode `json:"code"`
+	}
+	json.NewDecoder(resp.Body).Decode(&result)
+	if result.Code == vectorpb.ResultCode_ERROR_UPDATE_IN_PROGRESS {
+		return errors.New("the robot is still saving the last change, try again")
+	}
 	return nil
 }
 

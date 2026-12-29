@@ -18,6 +18,7 @@ import (
 
 	scp "github.com/bramvdbogaerde/go-scp"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
+	"github.com/kercre123/wire-pod/chipper/pkg/progress"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 	"golang.org/x/crypto/ssh"
 )
@@ -26,6 +27,8 @@ import (
 var defaultSSHKey []byte
 
 const ErrSSHKeyRejected = "ssh key rejected"
+
+const SSHTask = "ssh"
 
 var SetupScriptPath = "../vector-cloud/pod-bot-install.sh"
 
@@ -50,6 +53,7 @@ func setSSHStatus(s string) {
 	sshStatusMu.Lock()
 	sshStatus = s
 	sshStatusMu.Unlock()
+	progress.Update(SSHTask, s)
 }
 
 func takeSSHStatus() string {
@@ -64,6 +68,11 @@ func takeSSHStatus() string {
 
 func doErr(err error, msg string) error {
 	setSSHStatus("not running (last error: " + err.Error() + ", last step: " + msg + ")")
+	code := "ssh_failed"
+	if err.Error() == ErrSSHKeyRejected {
+		code = "ssh_key_rejected"
+	}
+	progress.Fail(SSHTask, code, err.Error()+" ("+msg+")")
 	return err
 }
 
@@ -192,6 +201,7 @@ func StartSSHSetup(ip string, key []byte) error {
 	if !sshRunning.CompareAndSwap(false, true) {
 		return errors.New("a bot is already being setup")
 	}
+	progress.Start(SSHTask, "Starting SSH setup")
 	go func() {
 		defer sshRunning.Store(false)
 		defer func() {
@@ -308,6 +318,7 @@ func setupBotViaSSH(ip string, signer ssh.Signer) error {
 	sshDoneIPs[ip] = true
 	sshStatus = "done"
 	sshStatusMu.Unlock()
+	progress.Finish(SSHTask, "Files transferred")
 	return nil
 }
 

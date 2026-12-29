@@ -9,6 +9,7 @@ package localization
 import (
 	"archive/zip"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
+	"github.com/kercre123/wire-pod/chipper/pkg/progress"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 )
 
@@ -42,10 +44,21 @@ var downloadClient = &http.Client{
 	},
 }
 
+const LanguageTask = "language"
+
+var ErrDownloading = errors.New("a language is already being downloaded")
+
 func setDownloadStatus(s string) {
 	downloadStatusMu.Lock()
 	downloadStatus = s
 	downloadStatusMu.Unlock()
+	if s == "success" {
+		progress.Finish(LanguageTask, "Language changed")
+	} else if strings.HasPrefix(s, "error") {
+		progress.Fail(LanguageTask, "download_failed", s)
+	} else {
+		progress.Update(LanguageTask, s)
+	}
 }
 
 func TakeDownloadStatus() string {
@@ -58,7 +71,32 @@ func TakeDownloadStatus() string {
 	return s
 }
 
+func beginDownload() bool {
+	if !downloading.CompareAndSwap(false, true) {
+		return false
+	}
+	progress.Start(LanguageTask, "Starting the download")
+	return true
+}
+
 func DownloadVoskModel(language string) {
+	if !beginDownload() {
+		logger.Println("Not downloading model because download is currently happening")
+		return
+	}
+	downloadVoskModel(language)
+}
+
+func StartVoskDownload(language string) error {
+	if !beginDownload() {
+		return ErrDownloading
+	}
+	go downloadVoskModel(language)
+	return nil
+}
+
+func downloadVoskModel(language string) {
+	defer downloading.Store(false)
 	filename := "vosk-model-small-"
 	if language == "en-US" {
 		filename = filename + "en-us-0.15.zip"
@@ -90,13 +128,9 @@ func DownloadVoskModel(language string) {
 		filename = filename + "ko-0.22.zip"
 	} else {
 		logger.Println("Language not valid? " + language)
+		setDownloadStatus("error: language not valid")
 		return
 	}
-	if !downloading.CompareAndSwap(false, true) {
-		logger.Println("Not downloading model because download is currently happening")
-		return
-	}
-	defer downloading.Store(false)
 	os.MkdirAll(vars.VoskModelPath, 0755)
 	url := URLPrefix + filename
 	var filep string

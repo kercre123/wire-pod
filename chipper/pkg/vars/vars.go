@@ -195,6 +195,7 @@ type JsonIntent struct {
 }
 
 type CustomIntent struct {
+	ID          string   `json:"id,omitempty"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	Utterances  []string `json:"utterances"`
@@ -363,6 +364,11 @@ func LoadCustomIntents() {
 		customIntentsMu.Lock()
 		unmarshalOrBackup(CustomIntentsPath, jsonBytes, &customIntents)
 		customIntentsExists = true
+		if giveIntentsIDsLocked() {
+			if err := saveCustomIntentsLocked(); err != nil {
+				logger.Println("Error saving custom intents: " + err.Error())
+			}
+		}
 		customIntentsMu.Unlock()
 		logger.Println("Loaded custom intents:")
 		for _, intent := range GetCustomIntents() {

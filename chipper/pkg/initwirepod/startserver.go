@@ -15,6 +15,7 @@ import (
 	chipperpb "github.com/digital-dream-labs/api/go/chipperpb"
 	"github.com/digital-dream-labs/api/go/jdocspb"
 	"github.com/digital-dream-labs/api/go/tokenpb"
+	"github.com/kercre123/wire-pod/chipper/pkg/api"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/mdnshandler"
 	chipperserver "github.com/kercre123/wire-pod/chipper/pkg/servers/chipper"
@@ -113,6 +114,12 @@ func BeginWirepodSpecific(sttInitFunc func() error, sttHandlerFunc interface{}, 
 	var err error
 	voiceProcessor, err = wp.New(sttInitFunc, sttHandlerFunc, voiceProcessorName)
 	wpweb.SttInitFunc = sttInitFunc
+	api.Server = api.ServerControls{
+		Running:      ServerRunning,
+		Restart:      RestartServer,
+		UseEscapePod: useEscapePod,
+		UseIP:        useIP,
+	}
 	go sdkWeb.BeginServer()
 	http.HandleFunc("/api-chipper/", ChipperHTTPApi)
 	if err != nil {
@@ -166,6 +173,20 @@ func StopServer() {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		logger.Println("Timed out waiting for chipper server to stop")
+	}
+}
+
+func ServerRunning() bool {
+	chipperMu.Lock()
+	defer chipperMu.Unlock()
+	if chipperDone == nil {
+		return false
+	}
+	select {
+	case <-chipperDone:
+		return false
+	default:
+		return true
 	}
 }
 

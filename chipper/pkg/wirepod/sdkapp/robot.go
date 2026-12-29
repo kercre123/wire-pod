@@ -33,6 +33,16 @@ type Robot struct {
 	bc     robotTask
 	events robotTask
 
+	stimMu       sync.Mutex
+	stimWatchers int
+	legacyMu     sync.Mutex
+	legacyStim   func()
+
+	driveMu       sync.Mutex
+	driveCount    int
+	motion        Motion
+	motionUnknown bool
+
 	camMu   sync.Mutex
 	camFeed *camFeed
 }
@@ -83,6 +93,10 @@ func (t *robotTask) running() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.cancel != nil
+}
+
+func (r *Robot) KeepAlive() {
+	r.touch()
 }
 
 func (r *Robot) touch() {

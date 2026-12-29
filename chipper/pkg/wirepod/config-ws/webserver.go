@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kercre123/wire-pod/chipper/pkg/api"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/scripting"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
@@ -90,7 +91,7 @@ func handleAddCustomIntent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := vars.AddCustomIntent(intent); err != nil {
+	if _, err := vars.AddCustomIntent(intent); err != nil {
 		http.Error(w, "error saving intent: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -267,36 +268,19 @@ func handleSetSTTInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	if vars.Config().STT.Service == "vosk" {
-		if !isValidLanguage(request.Language, localization.ValidVoskModels) {
-			http.Error(w, "language not valid", http.StatusBadRequest)
-			return
-		}
-		if !vars.IsVoskModelDownloaded(request.Language) {
-			go localization.DownloadVoskModel(request.Language)
-			fmt.Fprint(w, "downloading language model...")
-			return
-		}
-	} else if vars.Config().STT.Service == "whisper.cpp" {
-		if !isValidLanguage(request.Language, localization.ValidVoskModels) {
-			http.Error(w, "language not valid", http.StatusBadRequest)
-			return
-		}
-	} else {
-		http.Error(w, "service must be vosk or whisper", http.StatusBadRequest)
+	downloading, err := api.ChangeLanguage(request.Language)
+	if downloading {
+		fmt.Fprint(w, "downloading language model...")
 		return
 	}
-	if err := localization.SwitchLanguage(request.Language); err != nil {
-		logger.Println("Error switching language: " + err.Error())
-		if vars.Config().STT.Service == "vosk" {
-			go localization.DownloadVoskModel(request.Language)
-			fmt.Fprint(w, "downloading language model...")
-			return
-		}
-		http.Error(w, "error: the language could not be loaded, check the logs", http.StatusInternalServerError)
+	if errors.Is(err, api.ErrBadLanguage) || errors.Is(err, api.ErrNoLanguages) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	logger.Println("Reloaded voice processor successfully")
+	if err != nil {
+		http.Error(w, "error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	fmt.Fprint(w, "Language switched successfully.")
 }
 
@@ -339,49 +323,20 @@ func handleDeleteChats(w http.ResponseWriter) {
 }
 
 func handleGetVersionInfo(w http.ResponseWriter) {
-	var installedVer string
-	ver, err := os.ReadFile(vars.VersionFile)
-	if err == nil {
-		installedVer = strings.TrimSpace(string(ver))
-	}
-	currentVer, err := GetLatestReleaseTag("kercre123", "WirePod")
+	updates, err := api.CheckForUpdates()
 	if err != nil {
-		http.Error(w, "error communicating with github (ver): "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
-	}
-	currentCommit, err := GetLatestCommitSha()
-	if err != nil {
-		http.Error(w, "error communicating with github (commit): "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	type VersionInfo struct {
-		FromSource      bool   `json:"fromsource"`
-		InstalledVer    string `json:"installedversion"`
-		InstalledCommit string `json:"installedcommit"`
-		CurrentVer      string `json:"currentversion"`
-		CurrentCommit   string `json:"currentcommit"`
-		UpdateAvailable bool   `json:"avail"`
-	}
-	var fromSource bool
-	if installedVer == "" {
-		fromSource = true
-	}
-	var uAvail bool
-	if fromSource {
-		uAvail = vars.CommitSHA != strings.TrimSpace(currentCommit)
-	} else {
-		uAvail = installedVer != strings.TrimSpace(currentVer)
-	}
-	verInfo := VersionInfo{
-		FromSource:      fromSource,
-		InstalledVer:    installedVer,
-		InstalledCommit: vars.CommitSHA,
-		CurrentVer:      strings.TrimSpace(currentVer),
-		CurrentCommit:   strings.TrimSpace(currentCommit),
-		UpdateAvailable: uAvail,
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(verInfo)
+	json.NewEncoder(w).Encode(map[string]any{
+		"fromsource":       updates.FromSource,
+		"installedversion": updates.InstalledVersion,
+		"installedcommit":  updates.InstalledCommit,
+		"currentversion":   updates.LatestVersion,
+		"currentcommit":    updates.LatestCommit,
+		"avail":            updates.Available,
+	})
 }
 
 func handleGenerateCerts(w http.ResponseWriter) {
@@ -406,6 +361,7 @@ func StartWebServer() {
 	botsetup.RegisterSSHAPI()
 	botsetup.RegisterBLEAPI()
 	http.HandleFunc("/api/", apiHandler)
+	http.Handle("/api/v1/", api.Handler())
 	http.HandleFunc("/session-certs/", certHandler)
 	var webRoot http.Handler
 	if runtime.GOOS == "darwin" && vars.Packaged {
@@ -431,58 +387,6 @@ func StartWebServer() {
 		}
 		os.Exit(1)
 	}
-}
-
-func GetLatestCommitSha() (string, error) {
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", "https://api.github.com/repos/kercre123/wire-pod/commits", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("failed to get commits: %s", resp.Status)
-	}
-	type Commit struct {
-		Sha string `json:"sha"`
-	}
-	var commits []Commit
-	if err := json.NewDecoder(resp.Body).Decode(&commits); err != nil {
-		return "", err
-	}
-	if len(commits) == 0 {
-		return "", fmt.Errorf("no commits found")
-	}
-	return commits[0].Sha[:7], nil
-}
-
-func GetLatestReleaseTag(owner, repo string) (string, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", owner, repo)
-
-	resp, err := http.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	type Release struct {
-		TagName string `json:"tag_name"`
-	}
-	var release Release
-	if err := json.Unmarshal(body, &release); err != nil {
-		return "", err
-	}
-
-	return release.TagName, nil
 }
 
 func certHandler(w http.ResponseWriter, r *http.Request) {
@@ -538,15 +442,6 @@ func trimList(list []string) []string {
 func anyEmpty(values ...string) bool {
 	for _, v := range values {
 		if v == "" {
-			return true
-		}
-	}
-	return false
-}
-
-func isValidLanguage(language string, validLanguages []string) bool {
-	for _, lang := range validLanguages {
-		if lang == language {
 			return true
 		}
 	}

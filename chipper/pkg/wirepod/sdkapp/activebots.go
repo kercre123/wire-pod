@@ -10,38 +10,60 @@ import (
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 )
 
-type activeBot struct {
+type RobotInfo struct {
 	ESN         string `json:"esn"`
 	Name        string `json:"name"`         // what to show: display name, else the robot's own name
 	DisplayName string `json:"display_name"` // user-set display name only (empty if unset)
 	IP          string `json:"ip_address"`
 	Active      bool   `json:"active"`
 	SecondsSeen int64  `json:"seconds_since_seen"`
+	Eyes        *Eyes  `json:"eyes"`
 }
 
+type Eyes struct {
+	EyeColor       int       `json:"eye_color"`
+	CustomEyeColor *EyeColor `json:"custom_eye_color,omitempty"`
+}
 
-func activeBotsHandler(w http.ResponseWriter) {
-	bots := []activeBot{}
+func savedEyes(esn string) *Eyes {
+	jdoc, found := vars.GetJdoc("vic:"+esn, "vic.RobotSettings")
+	if !found {
+		return nil
+	}
+	var eyes Eyes
+	if err := json.Unmarshal([]byte(jdoc.JsonDoc), &eyes); err != nil {
+		return nil
+	}
+	return &eyes
+}
+
+func ListRobots() []RobotInfo {
+	bots := []RobotInfo{}
 	for _, robot := range vars.GetBotInfo().Robots {
 		name := robot.Name
 		if name == "" {
 			name = vars.RobotNameForESN(robot.Esn)
 		}
-		b := activeBot{
+		b := RobotInfo{
 			ESN:         robot.Esn,
 			Name:        name,
 			DisplayName: robot.Name,
 			IP:          robot.IPAddress,
 			Active:      vars.BotIsActive(robot.Esn),
 			SecondsSeen: -1,
+			Eyes:        savedEyes(robot.Esn),
 		}
 		if t, ok := vars.BotLastSeen(robot.Esn); ok {
 			b.SecondsSeen = int64(time.Since(t) / time.Second)
 		}
 		bots = append(bots, b)
 	}
+	return bots
+}
+
+func activeBotsHandler(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(bots)
+	json.NewEncoder(w).Encode(ListRobots())
 }
 
 // setBotNameHandler sets or clears a bot's display name. it doesn't need the bot

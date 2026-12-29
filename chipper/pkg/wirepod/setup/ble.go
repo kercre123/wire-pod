@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"net/http"
 	"os"
 	"runtime"
 	"strconv"
@@ -22,19 +21,9 @@ import (
 	"github.com/kercre123/vector-bluetooth/ble"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/mdnshandler"
+	"github.com/kercre123/wire-pod/chipper/pkg/progress"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 )
-
-type VectorsBle struct {
-	ID      int    `json:"id"`
-	Name    string `json:"name"`
-	Address string `json:"address"`
-}
-
-type WifiNetwork struct {
-	SSID     string `json:"ssid"`
-	AuthType int    `json:"authtype"`
-}
 
 var (
 	bleMu         sync.Mutex
@@ -76,6 +65,28 @@ func otaProgressString(s *ble.StatusCounter) string {
 	return "OTA download progress: " + fmt.Sprint(roundFloat(percent, 3)) + "%"
 }
 
+func reportOTAProgress(s *ble.StatusCounter) {
+	message := otaProgressString(s)
+	setOTAStatus(message)
+	if s.Error != "" {
+		progress.Fail(OTATask, "ota_failed", message)
+	} else if s.PacketTotal != 0 && s.PacketNumber == s.PacketTotal {
+		progress.Finish(OTATask, message)
+	} else {
+		progress.Update(OTATask, message)
+	}
+}
+
+func reportOTAResult(resp *ble.OTAStartResponse, err error) {
+	if err != nil {
+		progress.Fail(OTATask, "ota_failed", err.Error())
+	} else if resp.Status == otaCompleted || resp.Status == otaRebooting {
+		progress.Finish(OTATask, "OTA download is complete!")
+	} else {
+		progress.Fail(OTATask, "ota_failed", fmt.Sprintf("the robot stopped the update (status %d)", resp.Status))
+	}
+}
+
 func watchBLEStatus(ch chan ble.StatusChannel, stop chan struct{}) {
 	for {
 		select {
@@ -83,7 +94,7 @@ func watchBLEStatus(ch chan ble.StatusChannel, stop chan struct{}) {
 			return
 		case r := <-ch:
 			if r.OTAStatus != nil {
-				setOTAStatus(otaProgressString(r.OTAStatus))
+				reportOTAProgress(r.OTAStatus)
 			}
 		}
 	}
@@ -150,6 +161,7 @@ func resetBLE() error {
 		return nil
 	}
 	client := bleClient
+	progress.Fail(OTATask, "disconnected", "Bluetooth was disconnected")
 	close(bleStatusStop)
 	bleClient = nil
 	bleStatusStop = nil
@@ -201,18 +213,18 @@ func RobotStatus(client *ble.VectorBLE) (string, error) {
 	firmware := status.Version
 	switch {
 	case IsDevRobot(esn, firmware) && (strings.Contains(firmware, "0.9.0") || strings.Contains(firmware, "0.9.3")):
-		return "in_recovery_dev", nil
+		return RecoveryDev, nil
 	case (strings.Contains(firmware, "0.9.0") || strings.Contains(firmware, "0.9.3")):
-		return "in_recovery_prod", nil
+		return RecoveryProd, nil
 	case IsDevRobot(esn, firmware):
 		if ip, err := bleRobotIP(client); err == nil && sshDoneFor(ip) {
-			return "in_firmware_dev_ready", nil
+			return FirmwareDevReady, nil
 		}
-		return "in_firmware_dev", nil
+		return FirmwareDev, nil
 	case strings.Contains(firmware, "ep-"):
-		return "in_firmware_ep", nil
+		return FirmwareEP, nil
 	}
-	return "in_firmware_nonep", nil
+	return FirmwareNonEP, nil
 }
 
 func bleRobotIP(client *ble.VectorBLE) (string, error) {
@@ -243,285 +255,264 @@ func sendOnboardingInput(body string) error {
 	return err
 }
 
-func BluetoothSetupAPI(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/api-ble/get_ota_status" {
-		fmt.Fprint(w, getOTAStatus())
-		return
-	}
-
+func withBLE(fn func(client *ble.VectorBLE) error) error {
 	bleMu.Lock()
 	defer bleMu.Unlock()
-
-	switch r.URL.Path {
-	case "/api-ble/init":
-		if bleClient != nil {
-			if runtime.GOOS != "linux" || checkAdapterReady(bleClient) == nil {
-				fmt.Fprint(w, "success (ble already initiated, disconnect to reinit)")
-				return
-			}
-			resetBLE()
-		}
-		if err := initBLE(); err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, "success")
-		return
-	case "/api-ble/disconnect":
-		if err := resetBLE(); err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, "success")
-		return
-	}
-
 	if bleClient == nil {
-		fmt.Fprint(w, "error: init ble first")
-		return
+		return ErrBLENotStarted
 	}
+	return fn(bleClient)
+}
 
-	switch r.URL.Path {
-	case "/api-ble/scan":
-		devices, err := ScanForVectors(bleClient)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+func StartBLE() error {
+	bleMu.Lock()
+	defer bleMu.Unlock()
+	if bleClient != nil {
+		if runtime.GOOS != "linux" || checkAdapterReady(bleClient) == nil {
+			return nil
 		}
-		returnBytes, _ := json.Marshal(devices)
-		w.Write(returnBytes)
-	case "/api-ble/connect":
-		id, err := strconv.Atoi(r.FormValue("id"))
+		resetBLE()
+	}
+	return initBLE()
+}
+
+func StopBLE() error {
+	bleMu.Lock()
+	defer bleMu.Unlock()
+	return resetBLE()
+}
+
+func ScanRobots() ([]VectorsBle, error) {
+	var robots []VectorsBle
+	err := withBLE(func(client *ble.VectorBLE) error {
+		var err error
+		robots, err = ScanForVectors(client)
+		return err
+	})
+	return robots, err
+}
+
+func ConnectRobot(id int) error {
+	return withBLE(func(client *ble.VectorBLE) error {
+		err := ConnectVector(client, id)
 		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		if err := ConnectVector(bleClient, id); err != nil {
 			logger.Println("BLE connect error, resetting BLE client: " + err.Error())
 			resetBLE()
-			fmt.Fprint(w, "error: "+err.Error())
-			return
 		}
-		fmt.Fprint(w, "success")
-	case "/api-ble/send_pin":
-		err := SendPin(r.FormValue("pin"), bleClient)
-		if err == nil {
-			fmt.Fprint(w, "success")
-			return
-		}
-		if !strings.Contains(err.Error(), "EOF") {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+		return err
+	})
+}
+
+func EnterPin(pin string) error {
+	return withBLE(func(client *ble.VectorBLE) error {
+		err := SendPin(pin, client)
+		if err == nil || !strings.Contains(err.Error(), "EOF") {
+			return err
 		}
 		logger.Println("Wrong BLE pin was entered (sendpin error = eof), reinitializing BLE client")
 		resetBLE()
 		time.Sleep(time.Second)
 		if err := initBLE(); err != nil {
-			fmt.Fprint(w, "error reinitializing ble: "+err.Error())
-			return
+			return fmt.Errorf("error reinitializing ble: %w", err)
 		}
-		fmt.Fprint(w, "incorrect pin")
-	case "/api-ble/get_wifi_status":
-		resp, err := bleClient.GetStatus()
+		return ErrWrongPin
+	})
+}
+
+func GetRobotState() (RobotState, error) {
+	var robot RobotState
+	err := withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.GetStatus()
 		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+			return err
 		}
-		fmt.Fprint(w, resp.WifiState)
-	case "/api-ble/get_firmware_version":
-		resp, err := bleClient.GetStatus()
+		robot.Wifi = resp.WifiState == 1
+		robot.State, err = RobotStatus(client)
+		return err
+	})
+	return robot, err
+}
+
+func ScanWifi() ([]WifiNetwork, error) {
+	networks := []WifiNetwork{}
+	err := withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.WifiScan()
 		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+			return err
 		}
-		_, osVer, found := strings.Cut(resp.Version, "_os")
-		if !found {
-			fmt.Fprint(w, "error: unexpected version format: "+resp.Version)
-			return
+		for _, network := range resp.Networks {
+			networks = append(networks, WifiNetwork{
+				SSID:     network.WifiSSID,
+				AuthType: network.AuthType,
+			})
 		}
-		fmt.Fprint(w, strings.Split(osVer, "-")[0])
-	case "/api-ble/get_ip_address":
-		resp, err := bleClient.WifiIP()
+		return nil
+	})
+	return networks, err
+}
+
+func ConnectWifi(ssid, password string, authType int) (int, error) {
+	result := 0
+	err := withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.WifiConnect(ssid, password, 15, authType)
 		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+			return err
 		}
-		fmt.Fprint(w, resp.IPv4)
-	case "/api-ble/start_ota":
-		otaUrl := strings.TrimSpace(r.FormValue("url"))
-		if strings.Contains(otaUrl, "https://") {
-			fmt.Fprint(w, "error: ota URL must be http")
-			return
+		result = resp.Result
+		if result != wifiConnected {
+			return ErrWifiFailed
 		}
+		return nil
+	})
+	return result, err
+}
+
+func StartOTA(url string) (string, error) {
+	status := ""
+	err := withBLE(func(client *ble.VectorBLE) error {
 		setOTAStatus("OTA download progress: 0%")
+		progress.Start(OTATask, "Starting the update")
 		type result struct {
 			resp *ble.OTAStartResponse
 			err  error
 		}
 		done := make(chan result, 1)
-		client := bleClient
 		go func() {
-			resp, err := client.OTAStart(otaUrl)
+			resp, err := client.OTAStart(url)
+			reportOTAResult(resp, err)
 			done <- result{resp, err}
 		}()
 		select {
 		case res := <-done:
 			if res.err != nil {
-				fmt.Fprint(w, "error: "+res.err.Error())
-				return
+				return res.err
 			}
-			fmt.Fprint(w, res.resp.Status)
+			status = strconv.Itoa(res.resp.Status)
 		case <-time.After(15 * time.Second):
-			fmt.Fprint(w, "likely success")
+			status = "likely success"
 		}
-	case "/api-ble/stop_ota":
-		resp, err := bleClient.OTACancel()
+		return nil
+	})
+	return status, err
+}
+
+func CancelOTA() (string, error) {
+	reply := ""
+	err := withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.OTACancel()
 		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+			return err
 		}
-		fmt.Fprint(w, "success: "+string(resp))
-	case "/api-ble/do_dev_setup":
-		resp, err := bleClient.DownloadLogs()
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		logger.Println(resp.Filename)
-		f, err := os.Open(resp.Filename)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		defer f.Close()
-		tarReader := tar.NewReader(bzip2.NewReader(f))
-		for {
-			header, err := tarReader.Next()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				fmt.Fprint(w, "error: "+err.Error())
-				return
-			}
-			logger.Println(header.FileInfo().Name())
-		}
-		fmt.Fprint(w, "done")
-	case "/api-ble/scan_wifi":
-		resp, err := bleClient.WifiScan()
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		returnNetworks := []WifiNetwork{}
-		for _, network := range resp.Networks {
-			returnNetworks = append(returnNetworks, WifiNetwork{
-				SSID:     network.WifiSSID,
-				AuthType: network.AuthType,
-			})
-		}
-		returnJson, _ := json.Marshal(returnNetworks)
-		w.Write(returnJson)
-	case "/api-ble/connect_wifi":
-		authType, err := strconv.Atoi(r.FormValue("authType"))
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		if r.FormValue("ssid") == "" || (r.FormValue("password") == "" && authType != 0) {
-			fmt.Fprint(w, "error: ssid or password empty")
-			return
-		}
-		resp, err := bleClient.WifiConnect(r.FormValue("ssid"), r.FormValue("password"), 15, authType)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, resp.Result)
-	case "/api-ble/get_robot_status":
-		status, err := RobotStatus(bleClient)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, status)
-	case "/api-ble/do_auth":
+		reply = string(resp)
+		progress.Fail(OTATask, "cancelled", "The update was cancelled")
+		return nil
+	})
+	return reply, err
+}
+
+func Authenticate() error {
+	return withBLE(func(client *ble.VectorBLE) error {
 		for i := 0; i <= 3; i++ {
-			ok, err := AuthRobot(bleClient)
+			ok, err := AuthRobot(client)
 			if err != nil {
-				fmt.Fprint(w, "error: "+err.Error())
-				return
+				return err
 			}
 			if ok {
 				time.Sleep(time.Second)
-				fmt.Fprint(w, "success")
-				return
+				return nil
 			}
 			if !vars.Config().Server.EPConfig {
 				logger.Println("BLE authentication was not successful")
-				fmt.Fprint(w, "error authenticating")
-				return
+				return ErrAuthFailed
 			}
 			logger.Println("BLE authentication was not successful. Posting mDNS and trying again (" + fmt.Sprint(i) + "/3)...")
 			mdnshandler.PostmDNSNow()
 			time.Sleep(time.Second * 2)
 		}
 		logger.Println("BLE authentication attempts exhausted")
-		fmt.Fprint(w, "error authenticating")
-	case "/api-ble/dev_ssh_setup":
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		keyBytes, err := readOptionalKey(r)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		if err := checkSSHReady(keyBytes); err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		ip, err := bleRobotIP(bleClient)
-		if err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		if err := resetBLE(); err != nil {
-			logger.Println("Error closing BLE before SSH setup: " + err.Error())
-		}
-		logger.Println("BLE disconnected, starting SSH setup for " + ip)
-		if err := StartSSHSetup(ip, keyBytes); err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, "running "+ip)
-	case "/api-ble/reset_onboarding":
-		if err := sendOnboardingInput(`{"onboarding_set_phase_request": {"phase": 2}}`); err != nil {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
-		}
-		fmt.Fprint(w, "done")
-	case "/api-ble/onboard":
-		if r.FormValue("with_anim") == "true" {
+		return ErrAuthFailed
+	})
+}
+
+func FinishOnboarding(withAnim bool) error {
+	return withBLE(func(client *ble.VectorBLE) error {
+		if withAnim {
 			if err := sendOnboardingInput(`{"onboarding_wake_up_request": {}}`); err != nil {
-				fmt.Fprint(w, "error: "+err.Error())
-				return
+				return err
 			}
 			time.Sleep(time.Second * 21)
 		}
 		err := sendOnboardingInput(`{"onboarding_mark_complete_and_exit": {}}`)
 		var syntaxErr *json.SyntaxError
 		if err != nil && !errors.As(err, &syntaxErr) {
-			fmt.Fprint(w, "error: "+err.Error())
-			return
+			return err
 		}
 		if err := resetBLE(); err != nil {
 			logger.Println("Error disconnecting BLE after onboarding: " + err.Error())
 		}
-		fmt.Fprint(w, "done")
-	default:
-		http.Error(w, "not found", http.StatusNotFound)
-	}
+		return nil
+	})
 }
 
-func RegisterBLEAPI() {
-	http.HandleFunc("/api-ble/", BluetoothSetupAPI)
+func StartDevSetup(key []byte) (string, error) {
+	ip := ""
+	err := withBLE(func(client *ble.VectorBLE) error {
+		if err := checkSSHReady(key); err != nil {
+			return err
+		}
+		var err error
+		ip, err = bleRobotIP(client)
+		if err != nil {
+			return err
+		}
+		if err := resetBLE(); err != nil {
+			logger.Println("Error closing BLE before SSH setup: " + err.Error())
+		}
+		logger.Println("BLE disconnected, starting SSH setup for " + ip)
+		return StartSSHSetup(ip, key)
+	})
+	return ip, err
+}
+
+func firmwareVersion() (string, error) {
+	version := ""
+	err := withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.GetStatus()
+		if err != nil {
+			return err
+		}
+		_, osVer, found := strings.Cut(resp.Version, "_os")
+		if !found {
+			return errors.New("unexpected version format: " + resp.Version)
+		}
+		version = strings.Split(osVer, "-")[0]
+		return nil
+	})
+	return version, err
+}
+
+func downloadRobotLogs() error {
+	return withBLE(func(client *ble.VectorBLE) error {
+		resp, err := client.DownloadLogs()
+		if err != nil {
+			return err
+		}
+		logger.Println(resp.Filename)
+		f, err := os.Open(resp.Filename)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		tarReader := tar.NewReader(bzip2.NewReader(f))
+		for {
+			header, err := tarReader.Next()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			logger.Println(header.FileInfo().Name())
+		}
+	})
 }
