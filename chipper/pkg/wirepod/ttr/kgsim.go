@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -101,7 +100,7 @@ func removeEmojis(input string) string {
 	return result
 }
 
-func CreateAIReq(transcribedText, esn string, gpt3tryagain, isKG bool) openai.ChatCompletionRequest {
+func CreateAIReq(transcribedText, esn string, isKG bool) openai.ChatCompletionRequest {
 	defaultPrompt := "You are a helpful, animated robot called Vector. Keep the response concise yet informative."
 
 	var nChat []openai.ChatCompletionMessage
@@ -115,20 +114,8 @@ func CreateAIReq(transcribedText, esn string, gpt3tryagain, isKG bool) openai.Ch
 		smsg.Content = defaultPrompt
 	}
 
-	var model string
-
-	if gpt3tryagain {
-		model = openai.GPT3Dot5Turbo
-	} else if vars.Config().Knowledge.Provider == "openai" {
-		model = openai.GPT4oMini
-		if m := strings.TrimSpace(vars.Config().Knowledge.Model); m != "" {
-			model = m
-		}
-		logger.Println("Using " + model)
-	} else {
-		logger.Println("Using " + vars.Config().Knowledge.Model)
-		model = vars.Config().Knowledge.Model
-	}
+	model := llmModel()
+	logger.Println("Using " + model)
 
 	smsg.Content = CreatePrompt(smsg.Content, model, isKG)
 
@@ -143,17 +130,43 @@ func CreateAIReq(transcribedText, esn string, gpt3tryagain, isKG bool) openai.Ch
 		Content: transcribedText,
 	})
 
+	return newChatRequest(model, nChat)
+}
+
+func llmModel() string {
+	knowledge := vars.Config().Knowledge
+	model := strings.TrimSpace(knowledge.Model)
+	if model == "" && knowledge.Provider == "openai" {
+		return vars.DefaultOpenAIModel
+	}
+	return model
+}
+
+func newChatRequest(model string, msgs []openai.ChatCompletionMessage) openai.ChatCompletionRequest {
 	aireq := openai.ChatCompletionRequest{
 		Model:               model,
 		MaxCompletionTokens: 2048,
-		Temperature:         1,
-		TopP:                1,
-		FrequencyPenalty:    0,
-		PresencePenalty:     0,
-		Messages:            nChat,
+		Messages:            msgs,
 		Stream:              true,
 	}
+	if vars.Config().Knowledge.Provider == "openai" {
+		if model == openai.GPT6Luna || model == openai.GPT6Sol {
+			aireq.ReasoningEffort = openai.ReasoningEffortNone
+		} else if strings.HasPrefix(model, "gpt-6") {
+			aireq.ReasoningEffort = openai.ReasoningEffortLow
+		}
+	}
 	return aireq
+}
+
+func logLLMError(model string, err error) {
+	msg := "LLM error (" + model + "): " + err.Error()
+	var apiErr *openai.APIError
+	if errors.As(err, &apiErr) && apiErr.HTTPStatusCode == 404 {
+		msg = "The model " + model + " can't be used. It may have been shut down, or your API key may not have access to it. Choose another model in the Knowledge settings. (" + apiErr.Message + ")"
+	}
+	logger.Println(msg)
+	logger.LogUI(msg)
 }
 
 func findSentenceEnd(text string) (int, string) {
@@ -320,24 +333,12 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		return fail(err)
 	}
 
-	aireq := CreateAIReq(transcribedText, esn, false, isKG)
+	aireq := CreateAIReq(transcribedText, esn, isKG)
 
 	stream, err := c.CreateChatCompletionStream(ctx, aireq)
 	if err != nil {
-		log.Printf("Error creating chat completion stream: %v", err)
-		if !strings.Contains(err.Error(), "does not exist") || vars.Config().Knowledge.Provider != "openai" {
-			return fail(err)
-		}
-		logger.Println("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-		logger.LogUI("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-		aireq = CreateAIReq(transcribedText, esn, true, isKG)
-		logger.Println("Falling back to " + aireq.Model)
-		logger.LogUI("Falling back to " + aireq.Model)
-		stream, err = c.CreateChatCompletionStream(ctx, aireq)
-		if err != nil {
-			logger.Println("OpenAI still not returning a response even after falling back. Erroring.")
-			return fail(err)
-		}
+		logLLMError(aireq.Model, err)
+		return fail(err)
 	}
 	nChat := append(aireq.Messages, openai.ChatCompletionMessage{
 		Role: openai.ChatMessageRoleAssistant,
@@ -361,6 +362,8 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	}
 	speakCtx, stopSpeaking := context.WithCancel(ctx)
 	defer stopSpeaking()
+	voice := &openAIVoice{}
+	defer voice.Close()
 	go func() {
 		if InterruptKGSimWhenTouchedOrWaked(speakCtx, robot) {
 			signalStop(stop)
@@ -401,7 +404,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			logger.Println(sentence)
 			spoken = append(spoken, sentence)
 			nChat[len(nChat)-1].Content = strings.Join(spoken, " ")
-			if PerformActions(speakCtx, nChat, GetActionsFromString(sentence), robot) {
+			if PerformActions(speakCtx, nChat, GetActionsFromString(sentence), robot, voice) {
 				break
 			}
 			select {

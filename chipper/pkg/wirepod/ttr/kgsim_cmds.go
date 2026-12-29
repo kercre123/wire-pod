@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"sync"
@@ -282,13 +281,13 @@ func DoPlaySound(sound string, robot *vector.Vector) error {
 	return nil
 }
 
-func DoSayText(input string, robot *vector.Vector) error {
+func DoSayText(ctx context.Context, input string, robot *vector.Vector, voice *openAIVoice) error {
 
 	// just before vector speaks
 	removeSpecialCharacters(input)
 
-	if (vars.Config().STT.Language != "en-US" && vars.Config().Knowledge.Provider == "openai") || vars.Config().Knowledge.OpenAIVoiceWithEnglish {
-		err := DoSayText_OpenAI(robot, input)
+	if vars.Config().Knowledge.Provider == "openai" && (vars.Config().STT.Language != "en-US" || vars.Config().Knowledge.OpenAIVoiceWithEnglish) {
+		err := DoSayText_OpenAI(ctx, robot, voice, input)
 		return err
 	}
 	robot.Conn.SayText(
@@ -310,42 +309,15 @@ func pcmLength(data []byte) time.Duration {
 	return duration
 }
 
-func getOpenAIVoice(voice string) openai.SpeechVoice {
-	voiceMap := map[string]openai.SpeechVoice{
-		"alloy":   openai.VoiceAlloy,
-		"onyx":    openai.VoiceOnyx,
-		"fable":   openai.VoiceFable,
-		"shimmer": openai.VoiceShimmer,
-		"nova":    openai.VoiceNova,
-		"echo":    openai.VoiceEcho,
-		"":        openai.VoiceFable,
-	}
-	return voiceMap[voice]
-}
-
-// TODO
-func DoSayText_OpenAI(robot *vector.Vector, input string) error {
+func DoSayText_OpenAI(ctx context.Context, robot *vector.Vector, voice *openAIVoice, input string) error {
 	if strings.TrimSpace(input) == "" {
 		return nil
 	}
-	openaiVoice := getOpenAIVoice(vars.Config().Knowledge.OpenAIVoice)
-	// if vars.Config().Knowledge.OpenAIVoice == "" {
-	// 	openaiVoice = openai.VoiceFable
-	// } else {
-	// 	openaiVoice = getOpenAIVoice(vars.Config().Knowledge.OpenAIPrompt)
-	// }
-	oc := openai.NewClient(vars.Config().Knowledge.Key)
-	resp, err := oc.CreateSpeech(context.Background(), openai.CreateSpeechRequest{
-		Model:          openai.TTSModel1,
-		Input:          input,
-		Voice:          openaiVoice,
-		ResponseFormat: openai.SpeechResponseFormatPcm,
-	})
+	speechBytes, err := voice.Speak(ctx, input)
 	if err != nil {
-		logger.Println(err)
+		logger.Println("OpenAI voice error: " + err.Error())
 		return err
 	}
-	speechBytes, _ := io.ReadAll(resp)
 	vclient, err := robot.Conn.ExternalAudioStreamPlayback(context.Background())
 	if err != nil {
 		return err
@@ -387,7 +359,7 @@ func DoSayText_OpenAI(robot *vector.Vector, input string) error {
 	return nil
 }
 
-func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector) {
+func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector, voice *openAIVoice) {
 	logger.Println("Get image here...")
 	// get image
 	robot.Conn.EnableMirrorMode(context.Background(), &vectorpb.EnableMirrorModeRequest{
@@ -462,42 +434,15 @@ func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param 
 		return
 	}
 
-	aireq := openai.ChatCompletionRequest{
-		MaxCompletionTokens: 2048,
-		Temperature:         1,
-		TopP:                1,
-		FrequencyPenalty:    0,
-		PresencePenalty:     0,
-		Messages:            msgs,
-		Stream:              true,
-	}
-	if vars.Config().Knowledge.Provider == "openai" {
-		aireq.Model = openai.GPT4oMini
-		logger.Println("Using " + aireq.Model)
-	} else {
-		logger.Println("Using " + vars.Config().Knowledge.Model)
-		aireq.Model = vars.Config().Knowledge.Model
-	}
+	aireq := newChatRequest(llmModel(), msgs)
+	logger.Println("Using " + aireq.Model)
 	if ctx.Err() != nil {
 		return
 	}
 	stream, err := c.CreateChatCompletionStream(ctx, aireq)
 	if err != nil {
-		if strings.Contains(err.Error(), "does not exist") && vars.Config().Knowledge.Provider == "openai" {
-			logger.Println("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-			logger.LogUI("GPT-4 model cannot be accessed with this API key. You likely need to add more than $5 dollars of funds to your OpenAI account.")
-			aireq.Model = openai.GPT3Dot5Turbo
-			logger.Println("Falling back to " + aireq.Model)
-			logger.LogUI("Falling back to " + aireq.Model)
-			stream, err = c.CreateChatCompletionStream(ctx, aireq)
-			if err != nil {
-				logger.Println("OpenAI still not returning a response even after falling back. Erroring.")
-				return
-			}
-		} else {
-			logger.Println("LLM error: " + err.Error())
-			return
-		}
+		logLLMError(aireq.Model, err)
+		return
 	}
 
 	fmt.Println("LLM stream response: ")
@@ -510,7 +455,7 @@ func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param 
 				return
 			}
 			logger.Println(sentence)
-			PerformActions(ctx, msgs, GetActionsFromString(sentence), robot)
+			PerformActions(ctx, msgs, GetActionsFromString(sentence), robot, voice)
 		case <-ctx.Done():
 			return
 		}
@@ -522,7 +467,7 @@ func DoNewRequest(robot *vector.Vector) {
 	robot.Conn.AppIntent(context.Background(), &vectorpb.AppIntentRequest{Intent: "knowledge_question"})
 }
 
-func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector) bool {
+func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector, voice *openAIVoice) bool {
 	// assuming we have behavior control already
 	for _, action := range actions {
 		if ctx.Err() != nil {
@@ -530,7 +475,7 @@ func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, ac
 		}
 		switch {
 		case action.Action == ActionSayText:
-			DoSayText(action.Parameter, robot)
+			DoSayText(ctx, action.Parameter, robot, voice)
 		case action.Action == ActionPlayAnimation:
 			DoPlayAnimation(action.Parameter, robot)
 		case action.Action == ActionPlayAnimationWI:
@@ -539,7 +484,7 @@ func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, ac
 			go DoNewRequest(robot)
 			return true
 		case action.Action == ActionGetImage:
-			DoGetImage(ctx, msgs, action.Parameter, robot)
+			DoGetImage(ctx, msgs, action.Parameter, robot, voice)
 			return true
 		case action.Action == ActionPlaySound:
 			DoPlaySound(action.Parameter, robot)

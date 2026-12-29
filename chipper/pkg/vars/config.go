@@ -3,6 +3,7 @@ package vars
 import (
 	"encoding/json"
 	"os"
+	"regexp"
 	"sync"
 
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
@@ -11,6 +12,19 @@ import (
 // a way to create a JSON configuration for wire-pod, rather than the use of env vars
 
 var ApiConfigPath = "./apiConfig.json"
+
+const DefaultOpenAIModel = "gpt-6-luna"
+
+const DefaultOpenAIVoice = "cedar"
+
+var retiredOpenAIVoices = map[string]string{
+	"":      DefaultOpenAIVoice,
+	"fable": DefaultOpenAIVoice,
+	"onyx":  DefaultOpenAIVoice,
+	"nova":  "marin",
+}
+
+var retiredOpenAIModel = regexp.MustCompile(`^gpt-4o(-mini)?(-\d{4}-\d{2}-\d{2})?$`)
 
 var (
 	cfgMu  sync.RWMutex
@@ -52,6 +66,13 @@ type APIConfig struct {
 	} `json:"server"`
 	HasReadFromEnv   bool `json:"hasreadfromenv"`
 	PastInitialSetup bool `json:"pastinitialsetup"`
+}
+
+func CurrentOpenAIVoice(voice string) string {
+	if replacement, retired := retiredOpenAIVoices[voice]; retired {
+		return replacement
+	}
+	return voice
 }
 
 func Config() APIConfig {
@@ -146,6 +167,14 @@ func ReadConfig() {
 		if apiCfg.Knowledge.Model == "meta-llama/Llama-2-70b-chat-hf" {
 			logger.Println("Setting Together model to Llama3")
 			apiCfg.Knowledge.Model = "meta-llama/Llama-3-70b-chat-hf"
+		}
+		if apiCfg.Knowledge.Provider == "openai" && retiredOpenAIModel.MatchString(apiCfg.Knowledge.Model) {
+			logger.Println("Switching from " + apiCfg.Knowledge.Model + " to " + DefaultOpenAIModel)
+			apiCfg.Knowledge.Model = DefaultOpenAIModel
+		}
+		if voice := apiCfg.Knowledge.OpenAIVoice; voice != "" && voice != CurrentOpenAIVoice(voice) {
+			logger.Println("Switching from the " + voice + " voice to " + CurrentOpenAIVoice(voice))
+			apiCfg.Knowledge.OpenAIVoice = CurrentOpenAIVoice(voice)
 		}
 
 		writeBytes, _ := json.Marshal(apiCfg)
