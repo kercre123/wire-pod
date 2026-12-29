@@ -11,13 +11,17 @@ export const accents = [
   ["#00e000", "Green"],
 ];
 
-export const fonts = [["droid", "Droid Sans"], ["vga", "IBM VGA"]];
+export const fonts = [["plex", "IBM Plex"], ["vga", "IBM VGA"]];
 
-const defaults = { theme: "wire", accent: "", font: "droid" };
+const defaults = { theme: "wire", accent: "", font: "plex" };
 
 function load() {
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem("wirepod-ui")) };
+    const saved = { ...defaults, ...JSON.parse(localStorage.getItem("wirepod-ui")) };
+    if (!fonts.some(([name]) => name === saved.font)) {
+      saved.font = defaults.font;
+    }
+    return saved;
   } catch {
     return { ...defaults };
   }

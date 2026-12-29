@@ -208,8 +208,14 @@ func (r *Robot) watchIdle() {
 var (
 	robotsMu      sync.Mutex
 	robots        = map[string]*Robot{}
-	robotsPending = map[string]chan struct{}{}
+	robotsPending = map[string]*pendingRobot{}
 )
+
+type pendingRobot struct {
+	done  chan struct{}
+	robot *Robot
+	err   error
+}
 
 func newRobot(esn string) (*Robot, error) {
 	info, err := botconn.Lookup(esn)
@@ -222,7 +228,7 @@ func newRobot(esn string) (*Robot, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
+	checkCtx, checkCancel := context.WithTimeout(ctx, callTimeout)
 	defer checkCancel()
 	if _, err := vec.Conn.BatteryState(checkCtx, &vectorpb.BatteryStateRequest{}); err != nil {
 		cancel()
@@ -242,38 +248,32 @@ func newRobot(esn string) (*Robot, error) {
 
 func getRobot(serial string) (*Robot, error) {
 	esn := strings.ToLower(strings.TrimSpace(serial))
-	for {
-		robotsMu.Lock()
-		if r, ok := robots[esn]; ok {
-			robotsMu.Unlock()
-			r.touch()
-			return r, nil
-		}
-		if wait, ok := robotsPending[esn]; ok {
-			robotsMu.Unlock()
-			<-wait
-			continue
-		}
-		done := make(chan struct{})
-		robotsPending[esn] = done
+	robotsMu.Lock()
+	if r, ok := robots[esn]; ok {
 		robotsMu.Unlock()
-
-		r, err := newRobot(esn)
-
-		robotsMu.Lock()
-		delete(robotsPending, esn)
-		if err == nil {
-			robots[esn] = r
-		}
-		robotsMu.Unlock()
-		close(done)
-
-		if err != nil {
-			return nil, err
-		}
-		go r.watchIdle()
+		r.touch()
 		return r, nil
 	}
+	if pending, ok := robotsPending[esn]; ok {
+		robotsMu.Unlock()
+		<-pending.done
+		return pending.robot, pending.err
+	}
+	pending := &pendingRobot{done: make(chan struct{})}
+	robotsPending[esn] = pending
+	robotsMu.Unlock()
+
+	pending.robot, pending.err = newRobot(esn)
+
+	robotsMu.Lock()
+	delete(robotsPending, esn)
+	if pending.err == nil {
+		robots[esn] = pending.robot
+		go pending.robot.watchIdle()
+	}
+	robotsMu.Unlock()
+	close(pending.done)
+	return pending.robot, pending.err
 }
 
 func removeRobot(r *Robot) {

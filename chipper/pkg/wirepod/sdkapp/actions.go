@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	callTimeout   = 15 * time.Second
+	callTimeout   = 5 * time.Second
 	speechTimeout = 2 * time.Minute
 	wakeButtonURL = "/consolevarset?key=FakeButtonPressType&value=singlePressDetected"
 )
@@ -80,7 +80,7 @@ func (r *Robot) Battery() (*vectorpb.BatteryStateResponse, error) {
 }
 
 func (r *Robot) PressWakeButton() error {
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: callTimeout}
 	resp, err := client.Get("http://" + net.JoinHostPort(vars.HostOnly(r.Target), "8889") + wakeButtonURL)
 	if err != nil {
 		logger.Println("Error pressing the wake button: " + err.Error())

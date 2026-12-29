@@ -4,8 +4,32 @@
 }
 
 @font-face {
-  font-family: "Droid";
-  src: url("DroidSans.woff") format("woff");
+  font-family: "Plex Sans";
+  src: url("IBMPlexSans-Regular.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Plex Sans";
+  font-weight: 600;
+  src: url("IBMPlexSans-SemiBold.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Plex Mono";
+  src: url("IBMPlexMono-Regular.woff2") format("woff2");
+}
+
+:root {
+  --font-text: 14px/1.4 "Plex Sans", sans-serif;
+  --font-heading: 600 14px/1.4 "Plex Sans", sans-serif;
+  --font-mono: 13px/1.45 "Plex Mono", monospace;
+  --font-vga: 16px/1.25 "VGA", monospace;
+}
+
+[data-font="vga"] {
+  --font-text: var(--font-vga);
+  --font-heading: var(--font-vga);
+  --font-mono: var(--font-vga);
 }
 
 * {
@@ -23,24 +47,18 @@ body {
   grid-template: "side page" minmax(0, 1fr) "status status" auto / 208px minmax(0, 1fr);
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.4 "Droid", sans-serif;
-}
-
-[data-font="vga"] body,
-[data-font="vga"] :is(button, input, select, textarea) {
-  font-family: "VGA", monospace;
-  font-size: 16px;
+  font: var(--font-text);
 }
 
 h1,
 h2,
 legend,
-th,
-nav,
-footer,
-.tabs,
+th {
+  font: var(--font-heading);
+}
+
 .mono {
-  font: 16px/1.25 "VGA", monospace;
+  font: var(--font-mono);
 }
 
 h1,
@@ -77,6 +95,7 @@ a {
 }
 
 #side .brand {
+  font: var(--font-vga);
   border-bottom: 1px solid var(--line);
 }
 
@@ -463,7 +482,7 @@ tr.pick.on .dim {
   padding: 0;
   touch-action: none;
   user-select: none;
-  font: 16px "VGA", monospace;
+  font: var(--font-heading);
 }
 
 .pads {
