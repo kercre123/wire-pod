@@ -101,5 +101,5 @@ function setConn() {
 }
 
 function directToIndex() {
-  window.location.href = "/index.html";
+  window.location.href = "/";
 }

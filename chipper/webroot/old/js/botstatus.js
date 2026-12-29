@@ -190,7 +190,7 @@ function makeBotChip(bot) {
     if (!chip.classList.contains("active")) {
       return;
     }
-    window.location.href = "/sdkapp/settings.html?serial=" + encodeURIComponent(bot.esn);
+    window.location.href = "/old/sdkapp/settings.html?serial=" + encodeURIComponent(bot.esn);
   };
 
   const menuButton = document.createElement("div");
@@ -318,7 +318,7 @@ function updateBotChip(c, bot) {
   c.chip.title = "ESN: " + bot.esn + (bot.ip_address ? "\nIP: " + bot.ip_address : "");
   c.chip.classList.toggle("active", bot.active);
   c.statusText.textContent = bot.active ? "active" : lastSeenText(bot.seconds_since_seen);
-  const faceUrl = "url(/assets/" + (bot.active ? activeFace() : "wififace.gif") + ")";
+  const faceUrl = "url(/old/assets/" + (bot.active ? activeFace() : "wififace.gif") + ")";
   if (c.face_url !== faceUrl) {
     c.face.style.backgroundImage = faceUrl;
     c.face_url = faceUrl;

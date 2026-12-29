@@ -77,7 +77,7 @@ function drawNav() {
     add,
     h("div.group", {}, "Pod"),
     ...pod,
-    h("a.old", { href: "/" }, "Classic UI"),
+    h("a.old", { href: "/old/" }, "Classic UI"),
   );
   if (focused) {
     nav.querySelector(focused)?.focus();
@@ -113,7 +113,7 @@ async function start() {
   startEvents();
   const config = await get("/config");
   if (!config.setup_done) {
-    location.href = "/initial.html";
+    location.href = "/old/initial.html";
     return;
   }
   document.getElementById("status-lang").textContent = config.speech.language || config.speech.engine;

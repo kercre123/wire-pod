@@ -2,13 +2,13 @@
 
 @font-face{
   font-family: 'DroidSans';
-  src: url('DroidSans.woff') format('woff');
+  src: url('../../css/DroidSans.woff') format('woff');
   /*font license Apache V2.00: https://www.fontsquirrel.com/license/droid-sans*/
 }
 
 @font-face{
   font-family: 'IBMVGA';
-  src: url('PxPlus_IBM_VGA_8x16.ttf') format('truetype');
+  src: url('../../css/PxPlus_IBM_VGA_8x16.ttf') format('truetype');
   /* VileR's old school font pack - int10h.org */
 }
 
@@ -355,9 +355,9 @@ input[type='radio']:disabled:after {
   padding-bottom: 10px;
 }
 
-/* a simple gif loading from /assets/cloudface.gif and is 60x60px */
+/* a simple gif loading from /old/assets/cloudface.gif and is 60x60px */
 .botLoader {
-  background-image: url('/assets/cloudface.gif');
+  background-image: url('/old/assets/cloudface.gif');
   background-size: 60px 60px;
   background-position: center;
   background-clip: border-box;

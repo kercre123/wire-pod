@@ -1,11 +1,11 @@
 @font-face {
   font-family: "VGA";
-  src: url("../../css/PxPlus_IBM_VGA_8x16.ttf") format("truetype");
+  src: url("PxPlus_IBM_VGA_8x16.ttf") format("truetype");
 }
 
 @font-face {
   font-family: "Droid";
-  src: url("../../css/DroidSans.woff") format("woff");
+  src: url("DroidSans.woff") format("woff");
 }
 
 * {

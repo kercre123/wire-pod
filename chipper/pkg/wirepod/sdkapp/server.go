@@ -16,7 +16,7 @@ import (
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 )
 
-var serverFiles string = "./webroot/sdkapp"
+var serverFiles string = "./webroot/old/sdkapp"
 
 // DeleteRobot removes a bot from jdocs.json (entries whose thing is
 // "vic:<serial>") and from botSdkInfo.json (robots whose esn matches), removes

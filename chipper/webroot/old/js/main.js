@@ -66,7 +66,7 @@ function checkInited() {
     .then((response) => response.json())
     .then((config) => {
       if (!config.pastinitialsetup) {
-        window.location.href = "/initial.html";
+        window.location.href = "/old/initial.html";
       }
     });
 }

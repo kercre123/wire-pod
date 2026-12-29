@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
+	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 )
 
 var transCfg = &http.Transport{
@@ -77,6 +78,9 @@ func updateSettings(robot *Robot, settings any) error {
 	json.NewDecoder(resp.Body).Decode(&result)
 	if result.Code == vectorpb.ResultCode_ERROR_UPDATE_IN_PROGRESS {
 		return errors.New("the robot is still saving the last change, try again")
+	}
+	if _, err := robot.Settings(); err != nil {
+		logger.Println("Error reading back the settings of " + robot.ESN + ": " + err.Error())
 	}
 	return nil
 }
