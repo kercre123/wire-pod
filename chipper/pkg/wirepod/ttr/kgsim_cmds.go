@@ -111,7 +111,7 @@ var ValidLLMCommands []LLMCommand = []LLMCommand{
 	},
 	{
 		Command:         "playAnimation",
-		Description:     "Plays an animation on the robot. This will interrupt speech. Only use this if you are directed to play an animaion.",
+		Description:     "Plays a blocking animation on the robot. This will interrupt speech. Only use this if you are directed to play an animation, or if you want to end your response with an animation.",
 		ParamChoices:    "happy, veryHappy, sad, verySad, angry, frustrated, dartingEyes, confused, thinking, celebrate, love",
 		Action:          ActionPlayAnimation,
 		SupportedModels: []string{"all"},
@@ -248,10 +248,12 @@ func DoPlayAnimation(animation string, robot *vector.Vector) error {
 	return nil
 }
 
-func DoPlayAnimationWI(animation string, robot *vector.Vector) error {
+func DoPlayAnimationWI(animation string, robot *vector.Vector, playing *sync.WaitGroup) error {
 	for _, animThing := range animationMap {
 		if animation == animThing[0] {
+			playing.Add(1)
 			go func() {
+				defer playing.Done()
 				StartAnim_Queue(robot.Cfg.SerialNo)
 				robot.Conn.PlayAnimation(
 					context.Background(),
@@ -469,6 +471,7 @@ func DoNewRequest(robot *vector.Vector) {
 
 func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, actions []RobotAction, robot *vector.Vector, voice *openAIVoice) bool {
 	// assuming we have behavior control already
+	var playing sync.WaitGroup
 	for _, action := range actions {
 		if ctx.Err() != nil {
 			return false
@@ -479,8 +482,9 @@ func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, ac
 		case action.Action == ActionPlayAnimation:
 			DoPlayAnimation(action.Parameter, robot)
 		case action.Action == ActionPlayAnimationWI:
-			DoPlayAnimationWI(action.Parameter, robot)
+			DoPlayAnimationWI(action.Parameter, robot, &playing)
 		case action.Action == ActionNewRequest:
+			playing.Wait()
 			go DoNewRequest(robot)
 			return true
 		case action.Action == ActionGetImage:
@@ -490,19 +494,13 @@ func PerformActions(ctx context.Context, msgs []openai.ChatCompletionMessage, ac
 			DoPlaySound(action.Parameter, robot)
 		}
 	}
-	WaitForAnim_Queue(robot.Cfg.SerialNo)
+	playing.Wait()
 	return false
 }
 
 func animQueue(esn string) *sync.Mutex {
 	queue, _ := animQueues.LoadOrStore(esn, &sync.Mutex{})
 	return queue.(*sync.Mutex)
-}
-
-func WaitForAnim_Queue(esn string) {
-	queue := animQueue(esn)
-	queue.Lock()
-	queue.Unlock()
 }
 
 func StartAnim_Queue(esn string) {
