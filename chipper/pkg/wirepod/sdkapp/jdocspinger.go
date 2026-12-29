@@ -202,19 +202,40 @@ func connCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	mdnsAlreadyRunMu sync.Mutex
-	mdnsAlreadyRun   []string
+	mdnsMu       sync.Mutex
+	mdnsAttempts []string
 )
 
 var RunningMDNS bool
 
+const maxMDNSAttempts = 3
+
 func RunMDNS(botIP string) {
-	mdnsAlreadyRunMu.Lock()
-	alreadyRun := slices.Contains(mdnsAlreadyRun, botIP)
-	mdnsAlreadyRunMu.Unlock()
-	if alreadyRun {
+	mdnsMu.Lock()
+	if RunningMDNS {
+		mdnsMu.Unlock()
 		return
 	}
+	if botIP != "t" {
+		attempts := 0
+		for _, ip := range mdnsAttempts {
+			if ip == botIP {
+				attempts++
+			}
+		}
+		if attempts >= maxMDNSAttempts {
+			mdnsMu.Unlock()
+			return
+		}
+		mdnsAttempts = append(mdnsAttempts, botIP)
+	}
+	RunningMDNS = true
+	mdnsMu.Unlock()
+	defer func() {
+		mdnsMu.Lock()
+		RunningMDNS = false
+		mdnsMu.Unlock()
+	}()
 	fmt.Println("Running mDNS...")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
@@ -224,7 +245,10 @@ func RunMDNS(botIP string) {
 		logger.Println("mDNS resolver error: ", err)
 		return
 	}
-	resolver.Browse(ctx, "_ankivector._tcp", "local", entries)
+	if err := resolver.Browse(ctx, "_ankivector._tcp", "local", entries); err != nil {
+		logger.Println("mDNS browse error: ", err)
+		return
+	}
 	for entry := range entries {
 		if len(entry.AddrIPv4) == 0 {
 			continue
@@ -233,13 +257,13 @@ func RunMDNS(botIP string) {
 		ip := entry.AddrIPv4[0].String()
 		rinf, matched := vars.FindRecurringInfoByID(robotID)
 		if !matched {
-			mdnsAlreadyRunMu.Lock()
-			if !slices.Contains(mdnsAlreadyRun, botIP) {
-				mdnsAlreadyRun = append(mdnsAlreadyRun, botIP)
-			}
-			mdnsAlreadyRunMu.Unlock()
 			continue
 		}
+		mdnsMu.Lock()
+		mdnsAttempts = slices.DeleteFunc(mdnsAttempts, func(attempt string) bool {
+			return attempt == ip
+		})
+		mdnsMu.Unlock()
 		vars.AddToRInfo(rinf.ESN, robotID, ip)
 		fmt.Println("Updating robot " + robotID)
 		if err := vars.SetBotIP(rinf.ESN, ip); err != nil {
