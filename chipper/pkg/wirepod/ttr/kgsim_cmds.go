@@ -462,10 +462,11 @@ func DoGetImage(ctx context.Context, msgs []openai.ChatCompletionMessage, param 
 		return
 	}
 
+	temp, topP := samplerSettings()
 	aireq := openai.ChatCompletionRequest{
 		MaxCompletionTokens: 2048,
-		Temperature:         1,
-		TopP:                1,
+		Temperature:         temp,
+		TopP:                topP,
 		FrequencyPenalty:    0,
 		PresencePenalty:     0,
 		Messages:            msgs,
